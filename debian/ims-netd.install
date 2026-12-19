@@ -1,0 +1,5 @@
+usr/sbin/ims-netd
+usr/sbin/ims-netctl
+ims-netd/dist/ims-netd.conf etc/ims-netd/
+ims-netd/dist/ims-netd.service usr/lib/systemd/system/
+strongswan/conf/asterisk-ims.conf etc/strongswan.d/

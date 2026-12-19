@@ -1,0 +1,70 @@
+Source: asterisk-ims
+Section: comm
+Priority: optional
+Maintainer: André Valentin <avalentin@marcant.net>
+Build-Depends: debhelper-compat (= 13),
+               cmake,
+               pkgconf,
+               libcurl4-openssl-dev,
+               libjson-c-dev,
+               libssl-dev,
+               openssl,
+               python3,
+               bison,
+               bzip2,
+               dh-apparmor,
+               flex,
+               gperf,
+               libcap-dev,
+               libgcrypt20-dev,
+               libgmp3-dev,
+               libiptc-dev,
+               libkrb5-dev,
+               libldap2-dev,
+               libnm-dev,
+               libpam0g-dev,
+               libsqlite3-dev,
+               libsystemd-dev,
+               libtool,
+               libtss2-dev,
+               libxml2-dev,
+               po-debconf,
+               systemd-dev,
+               tzdata
+Standards-Version: 4.7.2
+Homepage: https://github.com/ddimension/asterisk-ims
+Vcs-Git: https://github.com/ddimension/asterisk-ims.git
+Vcs-Browser: https://github.com/ddimension/asterisk-ims
+Rules-Requires-Root: no
+
+Package: ims-netd
+Architecture: linux-any
+Depends: ${shlibs:Depends},
+         ${misc:Depends},
+         charon-systemd,
+         libstrongswan-extra-plugins,
+         strongswan-ims-plugins (= ${binary:Version})
+Description: IMS over VoWiFi for Asterisk: the network helper
+ ims-netd makes a SIM's number usable as a line by Asterisk over VoWiFi.
+ It owns everything that needs privileges: the SIM's authentication (AKA,
+ through a wwand router's wwand.simauth over HTTPS), the IPsec tunnel to
+ the operator's ePDG (charon over vici), a network namespace per line with
+ an XFRM interface, the IMS sec-agree SAs (3GPP TS 33.203) and the sockets
+ inside the line's namespace, passed to Asterisk over a Unix socket.
+ .
+ `ims-netd -t` checks a setup; /usr/share/doc/ims-netd/admin.md describes
+ it step by step.
+
+Package: strongswan-ims-plugins
+Architecture: linux-any
+Depends: ${shlibs:Depends}, ${misc:Depends}, ${sw:Depends}
+Description: strongSwan plugins for IMS over VoWiFi (asterisk-ims)
+ Plugins for Debian's charon, used by ims-netd:
+  - ext-aka: EAP-AKA with a SIM reached through an external program;
+  - epdg-idr: accepts the identity an ePDG answers with although the IMS
+    APN was sent as IDr (TS 24.302 7.2.2);
+  - ims-pcscf: requests the P-CSCF addresses (RFC 7651) and publishes them
+    per IKE_SA for ims-netd.
+ .
+ Built against the strongSwan version of the distribution; the
+ dependency pins its upstream version.

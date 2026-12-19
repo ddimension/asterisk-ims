@@ -1,0 +1,13 @@
+#!/bin/sh
+# charon loads its plugins at start: a running one gets them (and an
+# upgrade's new code) only with a restart. try-restart: a stopped charon
+# stays stopped.
+set -e
+
+if [ "$1" = configure ] && [ -d /run/systemd/system ]; then
+	deb-systemd-invoke try-restart strongswan.service >/dev/null || true
+fi
+
+#DEBHELPER#
+
+exit 0

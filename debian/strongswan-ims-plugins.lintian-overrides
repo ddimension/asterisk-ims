@@ -1,0 +1,3 @@
+# like Debian's own strongSwan plugins: libstrongswan and libsimaka live in
+# the private directory /usr/lib/ipsec
+custom-library-search-path RUNPATH /usr/lib/ipsec [usr/lib/ipsec/plugins/*]

@@ -1,0 +1,62 @@
+#!/usr/bin/make -f
+# Two builds in one source package:
+#  - ims-netd (CMake, the top level);
+#  - the charon plugins (strongswan/, CMake) against Debian's own strongSwan
+#    source, the component swsrc: configured with Debian's flags by its own
+#    debian/rules, libstrongswan and libsimaka built in it (docs/spike.md
+#    0.3), so the plugins match the charon of the distribution.
+export DEB_BUILD_MAINT_OPTIONS = hardening=+all
+include /usr/share/dpkg/buildflags.mk
+
+SW := $(CURDIR)/swsrc
+SWVER := $(shell dpkg-parsechangelog -l swsrc/debian/changelog -SVersion)
+SWUP := $(shell echo '$(SWVER)' | sed -e 's/-[^-]*$$//' -e 's/^[0-9]*://')
+# Debian's patches leave the autotools timestamps stale
+SWMAKE := $(MAKE) ACLOCAL=: AUTOMAKE=: AUTOCONF=: AUTOHEADER=:
+
+%:
+	dh $@ --buildsystem=cmake
+
+override_dh_auto_configure:
+	# -Werror is for development (CMakeLists.txt IMS_WERROR)
+	dh_auto_configure -- -DIMS_WERROR=OFF
+	# its own debian/rules, without our dh's settings (--buildsystem=cmake)
+	cd swsrc && env -u DH_INTERNAL_OPTIONS -u DH_INTERNAL_BUILDSYSTEM -u DH_INTERNAL_OVERRIDE \
+		$(MAKE) -f debian/rules override_dh_auto_configure
+
+override_dh_auto_build:
+	dh_auto_build
+	$(SWMAKE) -C swsrc/src/libstrongswan
+	$(SWMAKE) -C swsrc/src/libsimaka
+	# configured once libsimaka is there (strongswan/CMakeLists.txt finds it)
+	cmake -S strongswan -B build-sw -DSTRONGSWAN_SRC=$(SW) -DCMAKE_BUILD_TYPE=None \
+		-DCMAKE_INSTALL_PREFIX=/usr \
+		-DCMAKE_C_FLAGS="$(CFLAGS) $(CPPFLAGS)" -DCMAKE_MODULE_LINKER_FLAGS="$(LDFLAGS)"
+	cmake --build build-sw --verbose
+
+override_dh_auto_install:
+	dh_auto_install
+	DESTDIR=$(CURDIR)/debian/tmp cmake --install build-sw
+
+# The tests that need user namespaces (nstest_*) cannot run in every build
+# environment; CI runs them on its own (docs/spike.md).
+override_dh_auto_test:
+	dh_auto_test -- ARGS+="-E nstest_"
+
+override_dh_installsystemd:
+	dh_installsystemd --no-enable --no-start
+
+# libsimaka is Debian's (libcharon-extra-plugins, /usr/lib/ipsec): the
+# dependency comes from sw:Depends
+override_dh_shlibdeps:
+	dh_shlibdeps -l$(SW)/src/libsimaka/.libs -- --ignore-missing-info
+
+# the plugins fit the strongSwan upstream version they were built with
+override_dh_gencontrol:
+	dh_gencontrol -- \
+		-Vsw:Depends="charon-systemd (>= $(SWVER)), charon-systemd (<< $(SWUP).1~), libcharon-extra-plugins (>= $(SWVER)), libcharon-extra-plugins (<< $(SWUP).1~)"
+
+override_dh_auto_clean:
+	dh_auto_clean
+	rm -rf build-sw
+	[ ! -f swsrc/Makefile ] || $(SWMAKE) -C swsrc distclean

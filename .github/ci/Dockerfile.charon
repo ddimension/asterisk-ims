@@ -1,0 +1,12 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# Run-time image for charon tests: Debian's own charon, swanctl (vici) and
+# the eap-aka plugins, as on an Asterisk host. The plugins under test are
+# mounted in, and ims-netd/ims-netctl (their run-time libraries are here).
+ARG DIST=trixie
+FROM debian:${DIST}
+
+RUN apt-get update \
+ && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+	charon-systemd libcharon-extra-plugins libstrongswan-extra-plugins strongswan-swanctl iproute2 \
+	libcurl4t64 libjson-c5 python3 tcpdump \
+ && rm -rf /var/lib/apt/lists/*

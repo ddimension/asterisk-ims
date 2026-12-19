@@ -1,0 +1,35 @@
+Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/
+Upstream-Name: asterisk-ims
+Source: https://github.com/ddimension/asterisk-ims
+
+Files: *
+Copyright: 2026 André Valentin <avalentin@marcant.net>
+License: GPL-2.0-only
+
+Files: strongswan/*
+Copyright: 2026 André Valentin <avalentin@marcant.net>
+License: GPL-2.0-or-later
+
+Files: swsrc/*
+Copyright: 2004-2025 the strongSwan authors (see swsrc/debian/copyright)
+License: GPL-2.0-or-later
+Comment: Debian's strongSwan source, patched, only built from (headers,
+ config.h, libstrongswan and libsimaka for the link); nothing of it is
+ installed.
+
+License: GPL-2.0-only
+ This program is free software; you can redistribute it and/or modify it
+ under the terms of the GNU General Public License version 2 as published by
+ the Free Software Foundation.
+ .
+ On Debian systems, the full text of the GNU General Public License version
+ 2 can be found in the file /usr/share/common-licenses/GPL-2.
+
+License: GPL-2.0-or-later
+ This program is free software; you can redistribute it and/or modify it
+ under the terms of the GNU General Public License as published by the Free
+ Software Foundation; either version 2 of the License, or (at your option)
+ any later version.
+ .
+ On Debian systems, the full text of the GNU General Public License version
+ 2 can be found in the file /usr/share/common-licenses/GPL-2.

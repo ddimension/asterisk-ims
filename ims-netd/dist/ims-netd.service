@@ -1,0 +1,27 @@
+# SPDX-License-Identifier: GPL-2.0-only
+[Unit]
+Description=asterisk-ims network helper (VoWiFi tunnels, IMS sec-agree, SIM access)
+Documentation=file:///usr/share/doc/ims-netd/admin.md
+Wants=network-online.target strongswan.service
+After=network-online.target strongswan.service
+Before=asterisk.service
+
+[Service]
+Type=simple
+ExecStart=/usr/sbin/ims-netd -c /etc/ims-netd/ims-netd.conf
+Restart=on-failure
+RestartSec=5
+RuntimeDirectory=ims-netd
+RuntimeDirectoryMode=0750
+# No mount namespace of its own (no ProtectSystem=, PrivateTmp=): the lines'
+# netns are bind mounts under /run/netns that `ip netns` on the host must see.
+NoNewPrivileges=yes
+LimitCORE=0
+# CAP_CHOWN: the control socket for [general] group
+CapabilityBoundingSet=CAP_NET_ADMIN CAP_SYS_ADMIN CAP_NET_RAW CAP_CHOWN
+# A password as a systemd credential instead of password_file:
+#   LoadCredential=line0-rpcd:/etc/ims-netd/credentials/line0-rpcd
+# and password_credential = line0-rpcd in the line's section.
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,133 @@
+name: build
+
+# Tests (ctest, with the netns tests) and the Debian packages ims-netd and
+# strongswan-ims-plugins in debian:<dist> (the distribution in
+# debian/changelog). On main, a version that has no release yet becomes one:
+# tag debian/<version> (DEP-14), asset <source>__<dist>.tar with everything
+# the build produced. ddimension/debian_repository picks it up via
+# repository_dispatch "release-import" (secret DEBIAN_REPOSITORY_TOKEN;
+# debian_repository has no schedule) and publishes it in the signed APT
+# repository.
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - name: Build and test ims-netd
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends cmake pkg-config \
+            libcurl4-openssl-dev libjson-c-dev libssl-dev openssl python3
+          # the netns tests need unprivileged user namespaces
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+          cmake -S . -B build
+          cmake --build build -j
+          ctest --test-dir build --output-on-failure
+
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    outputs:
+      name: ${{ steps.meta.outputs.name }}
+      version: ${{ steps.meta.outputs.version }}
+      dist: ${{ steps.meta.outputs.dist }}
+      tag: ${{ steps.meta.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v7
+      - id: meta
+        run: |
+          name=$(sed -n '1s/^\([^ ]*\) .*/\1/p' debian/changelog)
+          version=$(sed -n '1s/^[^ ]* (\([^)]*\)).*/\1/p' debian/changelog)
+          dist=$(sed -n '1s/^[^ ]* ([^)]*) \([a-z-]*\);.*/\1/p' debian/changelog)
+          # DEP-14 tag: ':' -> '%', '~' -> '_'
+          tag="debian/$(echo "$version" | tr ':~' '%_')"
+          { echo "name=$name"; echo "version=$version"; echo "dist=$dist"; echo "tag=$tag"; } >> "$GITHUB_OUTPUT"
+          echo "$name $version for $dist, tag $tag"
+      - uses: docker/setup-buildx-action@v4
+      - name: Build environment
+        uses: docker/build-push-action@v7
+        env:
+          DOCKER_BUILD_RECORD_UPLOAD: false
+        with:
+          context: .
+          file: .github/ci/Dockerfile.deb
+          build-args: DIST=${{ steps.meta.outputs.dist }}
+          tags: build:${{ steps.meta.outputs.dist }}
+          load: true
+          cache-from: type=gha,scope=deb-${{ steps.meta.outputs.dist }}
+          cache-to: type=gha,mode=max,scope=deb-${{ steps.meta.outputs.dist }}
+      - name: strongSwan source (Debian's current)
+        run: |
+          docker run --rm -v "$PWD:/repo" -w /repo "build:${{ steps.meta.outputs.dist }}" \
+            .github/ci/fetch-strongswan.sh /repo/.swsrc "$(id -u):$(id -g)"
+      - name: Build packages
+        env:
+          OUT: out/${{ steps.meta.outputs.name }}__${{ steps.meta.outputs.dist }}
+        run: |
+          docker run --rm -u "$(id -u):$(id -g)" -e HOME=/tmp -v "$PWD:/repo" -w /repo \
+            "build:${{ steps.meta.outputs.dist }}" .github/ci/build-package.sh . .swsrc "$OUT"
+          tar -C out -cf "out/${OUT#out/}.tar" "${OUT#out/}"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ steps.meta.outputs.name }}__${{ steps.meta.outputs.dist }}
+          path: out/${{ steps.meta.outputs.name }}__${{ steps.meta.outputs.dist }}.tar
+          retention-days: 14
+
+  release:
+    needs: [test, build]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: ${{ needs.build.outputs.name }}__${{ needs.build.outputs.dist }}
+          path: dl
+      - name: Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.build.outputs.tag }}
+          VERSION: ${{ needs.build.outputs.version }}
+          DIST: ${{ needs.build.outputs.dist }}
+        run: |
+          if gh release view "$TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "release $TAG exists, version unchanged: nothing to release"; exit 0
+          fi
+          # an orig tarball is git archive HEAD: a new Debian revision of an
+          # upstream version already released would carry another orig of
+          # the same name. New code, new upstream version.
+          up="${VERSION%-*}"; up_tag="debian/$(echo "$up" | tr ':~' '%_')-"
+          if gh release list -R "$GITHUB_REPOSITORY" --limit 200 --json tagName -q '.[].tagName' |
+             grep -qF "$up_tag"; then
+            echo "::error::upstream version $up has a release already: raise it (debian/changelog), not only the Debian revision"; exit 1
+          fi
+          gh release create "$TAG" -R "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+            --title "$VERSION ($DIST)" \
+            --notes "Debian packages $VERSION for $DIST (ims-netd, strongswan-ims-plugins), built from $GITHUB_SHA. Published by ddimension/debian_repository." \
+            dl/*.tar
+      # every run on main, also when the release was there already: a
+      # dispatch that failed before is sent again (the import is idempotent)
+      - name: Tell debian_repository
+        env:
+          GH_TOKEN: ${{ secrets.DEBIAN_REPOSITORY_TOKEN }}
+        run: |
+          if [ -z "$GH_TOKEN" ]; then
+            echo "::error::DEBIAN_REPOSITORY_TOKEN not set: debian_repository has no schedule, run its import workflow by hand"; exit 1
+          fi
+          gh api repos/ddimension/debian_repository/dispatches -f event_type=release-import \
+            -f "client_payload[repo]=$GITHUB_REPOSITORY"
