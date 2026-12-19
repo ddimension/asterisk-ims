@@ -2350,7 +2350,9 @@ static int caller_restricted(struct ast_sip_session *session)
 		ast_party_id_copy(&id, &eff);
 	}
 	ast_channel_unlock(session->channel);
-	r = (ast_party_id_presentation(&id) & AST_PRES_RESTRICTION) != AST_PRES_ALLOWED;
+	/* restricted only: a call without a caller ID (unavailable) keeps the
+	 * line's identity, the network shows the line's number */
+	r = (ast_party_id_presentation(&id) & AST_PRES_RESTRICTION) == AST_PRES_RESTRICTED;
 	ast_party_id_free(&id);
 	return r;
 }

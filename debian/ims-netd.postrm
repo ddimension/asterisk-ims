@@ -1,0 +1,14 @@
+#!/bin/sh
+# purge: the configuration the postinst put in place (not a conffile);
+# the credentials directory stays when the admin left files in it.
+set -e
+
+if [ "$1" = purge ]; then
+	rm -f /etc/ims-netd/ims-netd.conf /etc/ims-netd/ims-netd.conf.dpkg-dist \
+		/etc/ims-netd/ims-netd.conf.dpkg-old
+	rmdir --ignore-fail-on-non-empty /etc/ims-netd/credentials /etc/ims-netd 2>/dev/null || true
+fi
+
+#DEBHELPER#
+
+exit 0

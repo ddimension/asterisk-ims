@@ -6,6 +6,13 @@ set -e
 
 #DEBHELPER#
 
+# the example becomes the configuration only where there is none: it is
+# not a conffile (an upgrade would ask about the admin's lines)
+if [ "$1" = configure ] && [ ! -e /etc/ims-netd/ims-netd.conf ]; then
+	install -d -m 0755 /etc/ims-netd
+	install -m 0644 /usr/share/ims-netd/ims-netd.conf /etc/ims-netd/ims-netd.conf
+fi
+
 if [ "$1" = configure ] && [ -n "$2" ] && [ -d /run/systemd/system ]; then
 	deb-systemd-invoke try-restart ims-netd.service >/dev/null || true
 fi

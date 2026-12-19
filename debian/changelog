@@ -1,3 +1,13 @@
+asterisk-ims (0.3.1+sw6.0.1.6.deb13u9-0~av1) trixie; urgency=medium
+
+  * res_pjsip_ims: only a restricted caller ID goes out anonymous (CLIR); a
+    call without one keeps the line's identity.
+  * ims-netd.conf is no longer a conffile: the package ships the example
+    as /usr/share/ims-netd/ims-netd.conf and installs it only when
+    /etc/ims-netd/ims-netd.conf is missing, so upgrades do not ask.
+
+ -- André Valentin <avalentin@marcant.net>  Sat, 19 Dec 2026 23:30:00 +0100
+
 asterisk-ims (0.3.0+sw6.0.1.6.deb13u9-0~av1) trixie; urgency=medium
 
   * charon: the resolve plugin is off. An ePDG's DNS servers (Telekom DE

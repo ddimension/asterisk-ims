@@ -104,7 +104,10 @@ section 1 is not needed and the line owns the card.
    a systemd credential: `LoadCredential=` in a drop-in for
    `ims-netd.service` and `password_credential =` in the line.
 
-4. `/etc/ims-netd/ims-netd.conf`, one section per line:
+4. `/etc/ims-netd/ims-netd.conf`, one section per line (the package puts
+   its commented example there when the file is missing; the example
+   stays in `/usr/share/ims-netd/ims-netd.conf`, and upgrades leave the
+   file alone):
 
        [line0]
        card = wwand:https://192.0.2.1/ubus#modem=wwmodem0
