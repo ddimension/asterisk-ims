@@ -297,3 +297,32 @@ interface across netns, the card over wwand.simauth, charon with our
 plugins on Debian's strongSwan, the tunnel to the ePDG in the line's
 netns, P-CSCF and inner address, and beyond the 401 a full registration
 with sec-agree and a de-registration over TCP.
+
+## Phase 1 and 2: done (2026-12-19)
+
+`res_pjsip_ims` on Asterisk 22.12 (asterisk-debian av2 with patch 9998),
+in the live container `spike/ast-live.sh` against Vodafone DE through the
+Chateau's SIM:
+
+- REGISTER: unprotected 401, IMS-AKA through ims-netd, the four
+  sec-agree SAs, the protected REGISTER 200 with P-Associated-URI and
+  Service-Route; the reg event subscribed. Refreshed in time (asked
+  `expires = 600`, granted 473 s, refreshed after half; the network did
+  not challenge again). After the tunnel was cut (`swanctl --terminate`):
+  registered again within 8 s, with a new inner address and P-CSCF. A
+  module reload de-registers (200) and registers again at once.
+- MO call to the mailbox: INVITE to `tel:` with phone-context, reliable
+  183 with SDP, PRACK, 180, 200, ACK, BYE; AMR, RTP both ways, no loss.
+- MT call from a fixed line (easybell): INVITE over TCP to port_us, 100
+  and 200 back over TCP, the copies of the responses over UDP uc→ps (what
+  Vodafone DE acts on), ACK, Echo for 20 s with AMR-WB both ways
+  (575/656 packets, loss 0), BYE from the far end.
+- RTP: no engine of its own. Asterisk binds its RTP and RTCP sockets in
+  the host; `res_pjsip_ims` swaps them (dup2, section 0.10) for sockets
+  ims-netd makes in the line's netns on the same port, when the first SDP
+  of the session goes out, and writes the inner address into the SDP and
+  as the instance's local address. Asterisk's own poll loop sees the same
+  fd numbers.
+- Asterisk logs `acl.c: Cannot connect to <media peer>: Network is
+  unreachable` once per call: `ast_ouraddrfor()` in the host's netns.
+  Harmless; the local address is set right after.

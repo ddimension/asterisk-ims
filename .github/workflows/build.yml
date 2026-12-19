@@ -34,7 +34,8 @@ jobs:
             libcurl4-openssl-dev libjson-c-dev libssl-dev openssl python3
           # the netns tests need unprivileged user namespaces
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
-          cmake -S . -B build
+          # the Asterisk module needs asterisk-dev-pjproject: built in the package job
+          cmake -S . -B build -DIMS_ASTERISK=OFF
           cmake --build build -j
           ctest --test-dir build --output-on-failure
 

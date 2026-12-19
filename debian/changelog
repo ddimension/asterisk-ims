@@ -1,3 +1,11 @@
+asterisk-ims (0.2.0+sw6.0.1.6.deb13u9-0~av1) trixie; urgency=medium
+
+  * New package asterisk-ims: res_pjsip_ims, the IMS line as a PJSIP
+    endpoint (REGISTER with IMS-AKA and sec-agree, refresh, reg event,
+    calls both ways, RTP in the line's netns).
+
+ -- André Valentin <avalentin@marcant.net>  Sat, 19 Dec 2026 16:38:42 +0100
+
 asterisk-ims (0.1.0+sw6.0.1.6.deb13u9-0~av1) trixie; urgency=medium
 
   * First Debian packages: ims-netd (the helper that owns a line's SIM

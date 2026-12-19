@@ -58,11 +58,11 @@ The steps below need about ten minutes per line.
 1. The packages from the ddimension repository
    (<https://ddimension.github.io/debian_repository>):
 
-       apt install ims-netd strongswan-ims-plugins
+       apt install ims-netd strongswan-ims-plugins asterisk-ims
 
-   (`asterisk-ims`, the Asterisk modules that register the line and
-   carry its calls, follows with phase 1 and 2 of docs/plan.md; until
-   then ims-netd brings the tunnel up and keeps it up.)
+   `asterisk-ims` (the module `res_pjsip_ims`) needs the Asterisk of the
+   same repository, at exactly the version it was built for (asterisk-debian
+   with the pjproject patch 9998); apt pulls that in.
 
    `ims-netd` pulls in `charon-systemd`, `libcharon-extra-plugins`
    (eap-aka) and `libstrongswan-extra-plugins` (fips-prf, needed by
@@ -77,7 +77,9 @@ The steps below need about ten minutes per line.
    charon (it loads plugins only at start): every IPsec SA of the host
    goes down for a moment, other VPNs included.
 
-2. The router's fingerprint, seen from here, must match step 1.5:
+2. The host must reach the router on TCP 443 (open a firewall between
+   them for exactly this port) and the ePDG on UDP 500 and 4500. The
+   router's fingerprint, seen from here, must match step 1.5:
 
        openssl s_client -connect 192.0.2.1:443 </dev/null 2>/dev/null |
          openssl x509 -noout -fingerprint -sha256
@@ -104,8 +106,9 @@ The steps below need about ten minutes per line.
    `epdg =` overrides the ePDG, for an operator whose 3GPP name does not
    resolve publicly.
 
-   With `asterisk-ims` (phase 1) also, in `[general]`:
+   And in `[general]`, for `asterisk-ims`:
 
+       [general]
        group = asterisk
 
    so that Asterisk may use the control socket (`/run/ims-netd/ctl`
@@ -155,11 +158,67 @@ The steps below need about ten minutes per line.
    minutes). `journalctl -u ims-netd` has the details, without keys or the
    IMSI.
 
+## 3. In Asterisk
+
+1. `/etc/asterisk/res_pjsip_ims.conf`, one section per ims-netd line:
+
+       cp /usr/share/asterisk-ims/res_pjsip_ims.conf.sample /etc/asterisk/res_pjsip_ims.conf
+
+   The sample's `[line0]` works as it is: everything is derived from the
+   SIM and from what the network answers. Its comments name the options
+   (the endpoint's name, EXTEN of incoming calls, the country code for
+   national numbers, the ports).
+
+2. The line's PJSIP endpoint:
+
+       cp /usr/share/asterisk-ims/pjsip_ims.conf.sample /etc/asterisk/pjsip_ims.conf
+       echo '#include pjsip_ims.conf' >> /etc/asterisk/pjsip.conf
+
+   Set `context =` to where incoming calls go, and `allow =` to the codecs
+   your other side speaks (AMR-WB and AMR need `codec_amr`, part of the
+   asterisk package of the repository). No transport: the module gives the
+   endpoint the line's own.
+
+3. The dialplan:
+
+       ; incoming: EXTEN is the line's number (+49...), CALLERID the caller's
+       [from-ims]
+       exten => _+X.,1,Dial(PJSIP/phone)
+
+       ; outgoing: national (0...), international (00..., +...) alike
+       exten => _0X.,1,Dial(PJSIP/${EXTEN}@ims-line0,120)
+
+   Emergency numbers are refused: this line cannot make emergency calls
+   (no emergency registration, TS 24.229 5.1.6).
+
+4. Load it:
+
+       asterisk -rx 'module load res_pjsip_ims.so'      # or restart Asterisk
+       asterisk -rx 'ims show lines'
+
+   `ims show lines` shows the registration, the inner address, the
+   P-CSCF, the sec-agree ports and the number:
+
+       Line     Endpoint           State                Detail
+       line0    ims-line0          registered           sip:+49NNNNNNNNNN@ims.mnc002.mcc262.3gppnetwork.org, 7688 s
+                inner 2001:db8::10, P-CSCF 2001:db8:1::5, slot 0 (ports uc 5062 us 5064 -> pc 33053 ps 6000), number +49NNNNNNNNNN
+
+   The registration is refreshed 10 minutes before it ends, over the
+   other client port (TS 33.203 7.4), never on the slot a call still
+   uses; after a tunnel loss the line registers again on its own. AMI:
+   action `IMSShowLines`.
+
 ## Debugging
 
 - A line's network is a netns of its own: `ip netns exec ims-line0 ip addr`
   shows the inner address, `ip netns exec ims-line0 ip xfrm state` the
   sec-agree SAs while registered.
 - The tunnel: `swanctl --list-sas` (connection `asterisk-ims<n>`).
+- SIP: `pjsip set logger on` shows the line's calls; the REGISTER and the
+  reg event's SUBSCRIBE go out on their own and show only their answers.
+- A warning `acl.c: Cannot connect to <P-CSCF media address>: Network is
+  unreachable` once per call is harmless: Asterisk looks for its own
+  address towards the media peer in the host's netns, where the IMS
+  network is not; the line's RTP runs in its netns.
 - The host needs only IKE (UDP 500 and 4500) and ESP out and their answers
   in; behind NAT charon uses UDP 4500.

@@ -3,6 +3,7 @@ Section: comm
 Priority: optional
 Maintainer: André Valentin <avalentin@marcant.net>
 Build-Depends: debhelper-compat (= 13),
+               asterisk-dev-pjproject (>= 1:22.12.0+dfsg+~cs6.17.60671434-0~av2),
                cmake,
                pkgconf,
                libcurl4-openssl-dev,
@@ -54,6 +55,19 @@ Description: IMS over VoWiFi for Asterisk: the network helper
  .
  `ims-netd -t` checks a setup; /usr/share/doc/ims-netd/admin.md describes
  it step by step.
+
+Package: asterisk-ims
+Architecture: linux-any
+Depends: ${shlibs:Depends}, ${misc:Depends}, ${ast:Depends}
+Recommends: ims-netd
+Description: IMS over VoWiFi for Asterisk: the PJSIP module
+ res_pjsip_ims makes the number of a SIM an Asterisk line: it registers
+ with the operator's IMS (IMS-AKA, sec-agree) through the tunnel ims-netd
+ keeps up, and carries the line's calls as a PJSIP endpoint, the media in
+ the line's network namespace.
+ .
+ Built against the pjproject of the Asterisk package it depends on (patch
+ 9998 of asterisk-debian): rebuilt for every Asterisk release.
 
 Package: strongswan-ims-plugins
 Architecture: linux-any

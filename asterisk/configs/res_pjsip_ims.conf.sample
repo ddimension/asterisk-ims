@@ -1,0 +1,20 @@
+; res_pjsip_ims: IMS lines (VoWiFi) of ims-netd as Asterisk lines.
+; Copy to /etc/asterisk/res_pjsip_ims.conf. One section per line; its name
+; is the line's section in /etc/ims-netd/ims-netd.conf.
+
+[general]
+;socket = /run/ims-netd/ctl     ; ims-netd's control socket
+
+[line0]
+;endpoint = ims-line0           ; the PJSIP endpoint (pjsip_ims.conf)
+;exten =                        ; EXTEN of incoming calls; default: the
+;                               ; line's number as the network gives it (+49...)
+;country_code =                 ; for national numbers (0...); default from
+;                               ; the SIM's MCC (49 for 262)
+;pani = IEEE-802.11             ; P-Access-Network-Info
+;user_agent = asterisk-ims
+;port_uc = 5062                 ; the protected client ports (two, they
+;port_uc2 = 5066                ; alternate per refresh) and the protected
+;port_us = 5064                 ; server port; +10 for each further line
+;expires = 600000               ; the registration time asked for (the network
+;                               ; decides; refreshed 10 min before the end)

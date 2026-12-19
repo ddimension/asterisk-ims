@@ -47,8 +47,8 @@ Asterisk 22 packages of
                                            │ Asterisk                                  │
                                            │  res_pjsip_ims: REGISTER (IMS-AKA,        │
                                            │   sec-agree), reg-event, IMS headers,     │
-                                           │   preconditions, the line's endpoint      │
-                                           │  res_rtp_ims: RTP engine "ims"            │
+                                           │   the line's endpoint, its RTP sockets    │
+                                           │   swapped into the netns                  │
                                            └──────────────────────────────────────────┘
 ```
 
@@ -58,7 +58,6 @@ Asterisk 22 packages of
 | card API, USIM layer | C, in `ims-netd` | ported from wwand-ims `ue/aka.uc`, `ue/reader.uc` |
 | strongSwan plugins `ext-aka`, `epdg-idr` | C | wwand-ims `src/strongswan/`, built against Debian's strongSwan 6.0.x. The `ext-aka` program asks `ims-netd` for the AKA |
 | `res_pjsip_ims` | C | new; logic from wwand-ims `ue/reg.uc`, `ue/regevent.uc`, `ue/call.uc`, `sipd/line_ue.uc`, `sipd/profile.uc` |
-| `res_rtp_ims` | C | new |
 | profiles | config | the keys of wwand-ims `ims_profile`, the derivations of section 4 |
 
 ## 3. Network setup on the Debian host
@@ -192,8 +191,8 @@ A status command shows each effective value with the layer it comes from.
 | Phase | Content | Done when |
 |---|---|---|
 | 0 spike (**done** 2026-12-19, docs/spike.md) | x-netns XFRM interface on the trixie kernel; card access to the Chateau's GDSP SIM over ubus/HTTPS; strongSwan with ext-aka/epdg-idr against Debian's strongSwan; a tunnel to the ePDG in a line netns; P-CSCF and inner address; a REGISTER from inside the netns up to the 401 | the 401 with Security-Server arrives in the netns |
-| 1 | `ims-netd` (card, tunnel, netns, sec-agree, fd passing: **done** with phase 0), `res_pjsip_ims` REGISTER with IMS-AKA and sec-agree, reg-event, status on the CLI and over AMI. A refresh needs a second set of client ports (TS 33.203 7.4: port_us, port_ps stay, port_uc and port_pc are new; ims-netd answers `ERR conflict` otherwise): res_pjsip_ims alternates port_uc between two values (5062/5066) with port_us 5064 fixed. Asterisk reaches the socket through `[general] group = asterisk` (all but `aka`) | registered, refreshed, re-registered after a tunnel loss |
-| 2 | calls MO/MT: 100rel/PRACK, preconditions, hold, DTMF (RFC 4733), `res_rtp_ims`, the pjproject TCP hook | calls both ways with AMR-WB |
+| 1 (**done** 2026-12-19) | `ims-netd` (card, tunnel, netns, sec-agree, fd passing: **done** with phase 0), `res_pjsip_ims` REGISTER with IMS-AKA and sec-agree, reg-event, status on the CLI and over AMI. A refresh needs a second set of client ports (TS 33.203 7.4: port_us, port_ps stay, port_uc and port_pc are new; ims-netd answers `ERR conflict` otherwise): res_pjsip_ims alternates port_uc between two values (5062/5066) with port_us 5064 fixed. Asterisk reaches the socket through `[general] group = asterisk` (all but `aka`) | registered, refreshed, re-registered after a tunnel loss |
+| 2 (**done** 2026-12-19, docs/spike.md "Phase 1 and 2") | calls MO/MT: 100rel/PRACK, DTMF (RFC 4733), the RTP sockets in the line's netns (no engine of its own: res_pjsip_ims swaps them when the first SDP goes out, section 0.10's dup2), the pjproject TCP hook (asterisk-debian 9998). Preconditions and hold: not needed by Vodafone DE so far | calls both ways with AMR-WB |
 | 3 | robustness (restarts of Asterisk, charon, ims-netd; re-auth; network de-registration), several lines, profiles, `rsim:` backend | |
 | 4 | Debian packages, CI, APT repository; perhaps SMS over IP | |
 
@@ -207,13 +206,13 @@ there.
 | wwand | `wwand-simauth`, a plugin of its own (AT, MBIM, QMI over core `sim.uc`'s APDU path): `list`, `identity`, `aka` and the `changed` event of section 4, no raw APDUs, no keys in the log. In progress; on the Chateau (wwand pre14) only after an upgrade, which the user decides |
 | wwand core | plugins may register their own ubus object: done (main 1d90cfc) |
 | wwand-rsim | `rsim-card` as a Debian package: **done** (0.1.1+p28-0~av1, amd64/trixie, in ddimension.github.io/debian_repository, all reader backends; new releases imported every 6 h; pcscd recommended) |
-| asterisk-debian | the pjproject socket-factory hook for TCP (patch under `third-party/pjproject/patches/`); pjproject headers in `asterisk-dev`, so that an out-of-tree module can use pjsip |
+| asterisk-debian | the pjproject socket-factory hook for TCP (patch 9998, under `third-party/pjproject/patches/`); pjproject headers in `asterisk-dev-pjproject` (pkg-config `asterisk-pjproject`), so that an out-of-tree module can use pjsip: **done** in av2 |
 
 ## 7. Packages (phase 4)
 
 | Package | Contents | Depends |
 |---|---|---|
-| `asterisk-ims` | `res_pjsip_ims.so`, `res_rtp_ims.so`, sample config | `asterisk (= <exact version>)`: rebuilt for every Asterisk release |
+| `asterisk-ims` | `res_pjsip_ims.so`, sample configs | `asterisk (= <exact version>)`: rebuilt for every Asterisk release |
 | `ims-netd` | the helper and `ims-netctl`, `ims-netd.service`, a sample `/etc/ims-netd/ims-netd.conf`, `docs/admin.md`; `ims-netd -t` checks a setup | `charon-systemd`, `libcharon-extra-plugins` (eap-aka), `strongswan-ims-plugins` |
 | `strongswan-ims-plugins` | `ext-aka`, `epdg-idr` (wwand-ims), `ims-pcscf` (ours: the P-CSCF request and a state file per IKE_SA for ims-netd; no log parsing, in place of strongSwan's `p-cscf`, which Debian does not build), the drop-in configs | pinned to Debian's strongSwan version; built against its source with Debian's flags (docs/spike.md 0.3, 0.4); depends on `libcharon-extra-plugins` (eap-aka) and `libstrongswan-extra-plugins` (fips-prf: EAP-AKA's PRF, without it charon answers EAP-AKA with NAK) |
 | `rsim-card` | from wwand-rsim (recommended, for `rsim:`) | in the repository since 0.1.1+p28-0~av1 |

@@ -1,6 +1,7 @@
 # Package build environment: Debian <DIST> + the build deps of debian/control
 # (strongSwan's own included: its source is configured in the build), with
-# deb-src for `apt-get source strongswan`.
+# deb-src for `apt-get source strongswan`, and the ddimension repository for
+# asterisk-dev-pjproject.
 #   docker build -f .github/ci/Dockerfile.deb --build-arg DIST=trixie .
 ARG DIST=trixie
 FROM debian:${DIST}
@@ -16,6 +17,11 @@ RUN sed -i 's/^Types: deb$/Types: deb deb-src/' /etc/apt/sources.list.d/debian.s
         build-essential devscripts equivs quilt git ca-certificates \
         xz-utils lintian fakeroot \
     && rm -rf /var/lib/apt/lists/*
+# asterisk-dev-pjproject (the module's build dependency) from the
+# ddimension APT repository, checked against its key kept here
+COPY .github/ci/ddimension-archive-keyring.asc /usr/share/keyrings/ddimension-archive-keyring.asc
+RUN printf 'Types: deb\nURIs: https://ddimension.github.io/debian_repository\nSuites: %s\nComponents: main\nSigned-By: /usr/share/keyrings/ddimension-archive-keyring.asc\n' \
+        "${DIST}" > /etc/apt/sources.list.d/ddimension.sources
 COPY debian/control /tmp/deps/debian/control
 RUN apt-get update && cd /tmp/deps \
     && mk-build-deps --install --remove --tool 'apt-get -y --no-install-recommends' debian/control \

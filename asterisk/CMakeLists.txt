@@ -1,0 +1,23 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# res_pjsip_ims: the Asterisk module, out of tree against asterisk-dev and
+# asterisk-dev-pjproject (asterisk-debian: the headers of the bundled
+# pjproject with patch 9998, sock_create() for the TCP transport).
+
+find_package(PkgConfig REQUIRED)
+pkg_check_modules(ASTPJ REQUIRED IMPORTED_TARGET asterisk-pjproject)
+find_path(ASTERISK_INCLUDE asterisk.h REQUIRED)
+set(AST_MODDIR "${CMAKE_INSTALL_LIBDIR}/asterisk/modules" CACHE PATH
+	"where Asterisk loads its modules from")
+
+add_library(res_pjsip_ims MODULE res_pjsip_ims.c)
+set_target_properties(res_pjsip_ims PROPERTIES PREFIX "")
+target_include_directories(res_pjsip_ims PRIVATE ${ASTERISK_INCLUDE})
+target_link_libraries(res_pjsip_ims PRIVATE PkgConfig::ASTPJ)
+target_compile_definitions(res_pjsip_ims PRIVATE
+	_GNU_SOURCE AST_MODULE="res_pjsip_ims" AST_MODULE_SELF_SYM=__internal_res_pjsip_ims_self)
+# Asterisk's headers do not pass -Wextra -Wshadow cleanly
+target_compile_options(res_pjsip_ims PRIVATE -Wno-unused-parameter -Wno-sign-compare
+	-Wno-shadow -Wno-missing-field-initializers -Wno-format-nonliteral)
+install(TARGETS res_pjsip_ims LIBRARY DESTINATION ${AST_MODDIR})
+install(FILES configs/res_pjsip_ims.conf.sample configs/pjsip_ims.conf.sample
+	DESTINATION ${CMAKE_INSTALL_DATADIR}/asterisk-ims)
