@@ -30,6 +30,12 @@ add_test(NAME nstest_secagree6
 		$<TARGET_FILE:nstest_secagree6> ${CMAKE_CURRENT_BINARY_DIR}/netns6)
 set_tests_properties(nstest_secagree6 PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
 
+add_executable(nstest_flushra tests/nstest_flushra.c)
+target_link_libraries(nstest_flushra imsnet)
+add_test(NAME nstest_flushra
+	COMMAND ${UNSHARE} -rn $<TARGET_FILE:nstest_flushra>)
+set_tests_properties(nstest_flushra PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 30)
+
 # The daemon and its control client.
 find_package(PkgConfig REQUIRED)
 pkg_check_modules(CURL REQUIRED IMPORTED_TARGET libcurl)

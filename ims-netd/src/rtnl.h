@@ -49,4 +49,8 @@ int rtnl_addr_del(int fd, int ifindex, int family, const union ims_addr *a, int 
 int rtnl_route_add(int fd, int family, const union ims_addr *dst, int prefixlen,
                    const union ims_addr *gw, int ifindex, uint32_t table);
 
+/* remove what router advertisements left on the link: SLAAC addresses and
+ * RTPROT_RA routes (IPv6); returns how many went, or -errno */
+int rtnl_flush_ra6(int fd, int ifindex);
+
 #endif

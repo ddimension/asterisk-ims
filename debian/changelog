@@ -1,3 +1,13 @@
+asterisk-ims (0.2.1+sw6.0.1.6.deb13u9-0~av1) trixie; urgency=medium
+
+  * ims-netd: no router advertisements, SLAAC or privacy addresses on a
+    line's XFRM interface (accept_ra, autoconf, use_tempaddr off in the
+    netns before the link goes up); leftovers of an RA in a netns that
+    outlived the daemon are removed.
+  * docs: reload the dialplan when setting up a line.
+
+ -- André Valentin <avalentin@marcant.net>  Sat, 19 Dec 2026 22:00:00 +0100
+
 asterisk-ims (0.2.0+sw6.0.1.6.deb13u9-0~av1) trixie; urgency=medium
 
   * New package asterisk-ims: res_pjsip_ims, the IMS line as a PJSIP

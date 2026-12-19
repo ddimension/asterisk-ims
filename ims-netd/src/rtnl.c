@@ -6,7 +6,9 @@
 #include <errno.h>
 #include <string.h>
 
+#include <sys/socket.h>
 #include <arpa/inet.h>
+#include <netinet/in.h>
 #include <net/if.h>
 #include <linux/if_addr.h>
 #include <linux/if_link.h>
@@ -246,4 +248,225 @@ rtnl_route_add(int fd, int family, const union ims_addr *dst, int prefixlen,
 		return -EMSGSIZE;
 
 	return nl_talk(fd, &m, 0, NULL, 0);
+}
+
+/*
+ * What router advertisements left on an IPv6 link: SLAAC addresses (global,
+ * not IFA_F_PERMANENT) and routes of protocol RTPROT_RA. A dump first, then
+ * each found message sent back as its delete.
+ */
+enum { RA_MAX = 16, RA_MSG = 512 };
+
+struct ra_found {
+	int n;
+	bool full;
+	/* the prefixes of the addresses removed: their on-link routes go too */
+	int np;
+	struct { struct in6_addr a; int plen; } pfx[RA_MAX];
+	struct {
+		struct nlmsghdr h;
+		char body[RA_MSG];
+	} __attribute__((aligned(NLMSG_ALIGNTO))) msg[RA_MAX];
+};
+
+static bool
+ra_addr(struct nlmsghdr *r, int ifindex)
+{
+	struct ifaddrmsg *ifa = NLMSG_DATA(r);
+	uint32_t flags;
+	struct rtattr *rta;
+	int len;
+
+	if (r->nlmsg_type != RTM_NEWADDR || r->nlmsg_len < NLMSG_LENGTH(sizeof(*ifa)))
+		return false;
+	if (ifa->ifa_family != AF_INET6 || (int)ifa->ifa_index != ifindex ||
+	    ifa->ifa_scope != RT_SCOPE_UNIVERSE)
+		return false;
+	flags = ifa->ifa_flags;
+	len = IFA_PAYLOAD(r);
+	for (rta = IFA_RTA(ifa); RTA_OK(rta, len); rta = RTA_NEXT(rta, len))
+		if (rta->rta_type == IFA_FLAGS && RTA_PAYLOAD(rta) >= sizeof(uint32_t))
+			memcpy(&flags, RTA_DATA(rta), sizeof(flags));
+	return !(flags & IFA_F_PERMANENT);
+}
+
+static bool
+same_prefix(const struct in6_addr *a, const struct in6_addr *b, int plen)
+{
+	int bytes = plen / 8, bits = plen % 8;
+
+	if (memcmp(a, b, bytes))
+		return false;
+	return !bits || !((a->s6_addr[bytes] ^ b->s6_addr[bytes]) & (0xff00 >> bits));
+}
+
+/* RTPROT_RA (default and RIO routes); and the on-link prefix of an RA's PIO,
+ * which the kernel adds as RTPROT_KERNEL: with an expiry, or the prefix of a
+ * SLAAC address removed before */
+static bool
+ra_route(struct nlmsghdr *r, int ifindex, const struct ra_found *f)
+{
+	struct rtmsg *rt = NLMSG_DATA(r);
+	struct rtattr *rta;
+	struct in6_addr dst = { 0 };
+	int len, oif = 0;
+	bool expires = false;
+
+	if (r->nlmsg_type != RTM_NEWROUTE || r->nlmsg_len < NLMSG_LENGTH(sizeof(*rt)))
+		return false;
+	if (rt->rtm_family != AF_INET6 || rt->rtm_type != RTN_UNICAST)
+		return false;
+	if (rt->rtm_protocol != RTPROT_RA && rt->rtm_protocol != RTPROT_KERNEL)
+		return false;
+	len = RTM_PAYLOAD(r);
+	for (rta = RTM_RTA(rt); RTA_OK(rta, len); rta = RTA_NEXT(rta, len)) {
+		if (rta->rta_type == RTA_OIF && RTA_PAYLOAD(rta) >= sizeof(uint32_t))
+			memcpy(&oif, RTA_DATA(rta), sizeof(oif));
+		else if (rta->rta_type == RTA_DST && RTA_PAYLOAD(rta) >= sizeof(dst))
+			memcpy(&dst, RTA_DATA(rta), sizeof(dst));
+		/* a dump gives the expiry in the cache info, not as RTA_EXPIRES */
+		else if (rta->rta_type == RTA_CACHEINFO &&
+		         RTA_PAYLOAD(rta) >= sizeof(struct rta_cacheinfo))
+			expires = ((struct rta_cacheinfo *)RTA_DATA(rta))->rta_expires != 0;
+	}
+	if (oif != ifindex)
+		return false;
+	if (rt->rtm_protocol == RTPROT_RA)
+		return true;
+	/* kernel routes: never the link-local /64 nor a host route */
+	if (rt->rtm_dst_len == 0 || rt->rtm_dst_len >= 128 || IN6_IS_ADDR_LINKLOCAL(&dst) ||
+	    IN6_IS_ADDR_MULTICAST(&dst))
+		return false;
+	if (expires)
+		return true;
+	for (int i = 0; i < f->np; i++)
+		if (f->pfx[i].plen == rt->rtm_dst_len && same_prefix(&f->pfx[i].a, &dst, f->pfx[i].plen))
+			return true;
+	return false;
+}
+
+/* remember an address's prefix (IFA_ADDRESS / ifa_prefixlen) */
+static void
+note_prefix(struct nlmsghdr *r, struct ra_found *f)
+{
+	struct ifaddrmsg *ifa = NLMSG_DATA(r);
+	struct rtattr *rta;
+	int len = IFA_PAYLOAD(r);
+
+	if (f->np >= RA_MAX || ifa->ifa_prefixlen >= 128)
+		return;
+	for (rta = IFA_RTA(ifa); RTA_OK(rta, len); rta = RTA_NEXT(rta, len))
+		if ((rta->rta_type == IFA_ADDRESS || rta->rta_type == IFA_LOCAL) &&
+		    RTA_PAYLOAD(rta) >= sizeof(struct in6_addr)) {
+			memcpy(&f->pfx[f->np].a, RTA_DATA(rta), sizeof(struct in6_addr));
+			f->pfx[f->np++].plen = ifa->ifa_prefixlen;
+			return;
+		}
+}
+
+static int
+ra_dump(int fd, uint16_t type, int ifindex, struct ra_found *f)
+{
+	char buf[NL_BUFSIZE * 4] __attribute__((aligned(NLMSG_ALIGNTO)));
+	struct sockaddr_nl sa = { .nl_family = AF_NETLINK };
+	struct nl_msg m;
+	/* a new seq per dump: what an aborted dump left queued on the socket,
+	 * its NLMSG_DONE included, is skipped below by the seq check */
+	static uint32_t dumps;
+	uint32_t seq = 0x7a000000u | (++dumps & 0xffffffu);
+	int done = 0;
+
+	if (type == RTM_GETADDR) {
+		struct ifaddrmsg *ifa = nl_begin(&m, type, NLM_F_REQUEST | NLM_F_DUMP, sizeof(*ifa));
+
+		ifa->ifa_family = AF_INET6;
+	} else {
+		struct rtmsg *rt = nl_begin(&m, type, NLM_F_REQUEST | NLM_F_DUMP, sizeof(*rt));
+
+		rt->rtm_family = AF_INET6;
+	}
+	m.nlh->nlmsg_seq = seq;
+	if (sendto(fd, m.nlh, m.nlh->nlmsg_len, 0, (struct sockaddr *)&sa, sizeof(sa)) < 0)
+		return -errno;
+	while (!done) {
+		ssize_t n;
+		struct nlmsghdr *r;
+
+		do {
+			n = recv(fd, buf, sizeof(buf), 0);
+		} while (n < 0 && errno == EINTR);
+		if (n < 0)
+			return errno == EAGAIN ? -ETIMEDOUT : -errno;
+		for (r = (struct nlmsghdr *)buf; n > 0 && NLMSG_OK(r, (size_t)n); r = NLMSG_NEXT(r, n)) {
+			bool hit;
+
+			if (r->nlmsg_seq != seq)
+				continue;
+			if (r->nlmsg_type == NLMSG_DONE) {
+				done = 1;
+				break;
+			}
+			if (r->nlmsg_type == NLMSG_ERROR) {
+				struct nlmsgerr *e = NLMSG_DATA(r);
+
+				return r->nlmsg_len >= NLMSG_LENGTH(sizeof(*e)) ? e->error : -EPROTO;
+			}
+			hit = type == RTM_GETADDR ? ra_addr(r, ifindex) : ra_route(r, ifindex, f);
+			if (!hit)
+				continue;
+			if (f->n >= RA_MAX || r->nlmsg_len > sizeof(f->msg[0])) {
+				/* the rest in the next pass; an oversized one never fits */
+				if (r->nlmsg_len > sizeof(f->msg[0]))
+					return -EMSGSIZE;
+				f->full = true;
+				continue;
+			}
+			memcpy(&f->msg[f->n++], r, r->nlmsg_len);
+			if (type == RTM_GETADDR)
+				note_prefix(r, f);
+		}
+	}
+	return 0;
+}
+
+int
+rtnl_flush_ra6(int fd, int ifindex)
+{
+	static const uint16_t dump[2] = { RTM_GETADDR, RTM_GETROUTE };
+	static struct ra_found f;
+	int rc = 0, gone = 0;
+
+	f.np = 0;
+	/* a pass per dump while it filled up: at most 8 x RA_MAX of each */
+	for (int d = 0, pass = 0; d < 2; pass++) {
+		int r;
+
+		f.n = 0;
+		f.full = false;
+		r = ra_dump(fd, dump[d], ifindex, &f);
+		if (r)
+			return r;
+		for (int i = 0; i < f.n; i++) {
+			struct nl_msg m;
+			struct nlmsghdr *h = &f.msg[i].h;
+
+			memset(m.buf, 0, sizeof(m.buf));
+			memcpy(m.buf, h, h->nlmsg_len);
+			m.nlh = (struct nlmsghdr *)m.buf;
+			m.nlh->nlmsg_type = dump[d] == RTM_GETADDR ? RTM_DELADDR : RTM_DELROUTE;
+			m.nlh->nlmsg_flags = 0;
+			r = nl_talk(fd, &m, 0, NULL, 0);
+			if (!r)
+				gone++;
+			else if (r != -ENOENT && r != -EADDRNOTAVAIL && r != -ESRCH && !rc)
+				rc = r;
+		}
+		if (f.full && pass >= 7)
+			return rc ? rc : -E2BIG;
+		if (!f.full || rc) {
+			d++;
+			pass = -1;
+		}
+	}
+	return rc ? rc : gone;
 }

@@ -193,6 +193,7 @@ The steps below need about ten minutes per line.
 
 4. Load it:
 
+       asterisk -rx 'dialplan reload'                   # 'ael reload' for extensions.ael
        asterisk -rx 'module load res_pjsip_ims.so'      # or restart Asterisk
        asterisk -rx 'ims show lines'
 

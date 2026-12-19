@@ -118,6 +118,33 @@ static int net_setup(struct tunnels *ts, struct tunnel *t)
 		}
 		idx = rtnl_link_index(t->rt_ns, t->ifname);
 	}
+	/* the ePDG sends router advertisements through the tunnel: the inner
+	 * address is the IKE virtual IP alone, no SLAAC address or RA route
+	 * next to it (the kernel would pick it as the source of unbound
+	 * sockets), and no privacy (temporary) addresses either. Before the
+	 * link goes up, so no RA is taken in between */
+	if (idx > 0) {
+		static const char *const keys[] = { "accept_ra", "autoconf", "use_tempaddr" };
+		static const char *const ifs[] = { "default", NULL };
+		char path[96];
+		unsigned k, i;
+
+		for (i = 0; i < 2; i++)
+			for (k = 0; k < sizeof(keys) / sizeof(keys[0]); k++) {
+				snprintf(path, sizeof(path), "net/ipv6/conf/%s/%s",
+					 ifs[i] ? ifs[i] : t->ifname, keys[k]);
+				rc = netns_sysctl(t->nsfd, path, "0");
+				if (rc)
+					logmsg("[%s] sysctl %s: %s", t->conf->name, path, strerror(-rc));
+			}
+		/* a netns that outlived us may hold what an RA brought before */
+		rc = rtnl_flush_ra6(t->rt_ns, idx);
+		if (rc > 0)
+			logmsg("[%s] removed %d address(es)/route(s) from router advertisements",
+			       t->conf->name, rc);
+		else if (rc < 0)
+			logmsg("[%s] flushing RA addresses: %s", t->conf->name, strerror(-rc));
+	}
 	rc = idx > 0 ? rtnl_link_set(t->rt_ns, idx, true, XFRM_MTU) : idx;
 	if (rc) {
 		set_err(t, "xfrm interface up", rc);
