@@ -11,7 +11,8 @@
  * Backends, chosen by the URI of the line's `card` setting:
  *
  *   wwand:<https URL of /ubus>#modem=<name>   a router's wwand.simauth
- *   rsim:<spec>                               (later) rsim-card's readers
+ *   rsim:<spec>                               a reader of this host, through
+ *                                             wwand-rsim's rsim-card <spec>
  *
  * Calls block; they take well under a second (an AKA over HTTPS on the
  * Chateau's E392 answered in 0.07 s), at most about 10 s when the router
@@ -77,6 +78,7 @@ struct card_conf {
 	const char *password;       /* wwand: its password (wiped by the caller) */
 	const char *tls_sha256;     /* wwand: the pinned certificate, AA:BB:.. */
 	unsigned session_timeout;   /* wwand: rpcd session lifetime, seconds */
+	const char *rsim_card;      /* rsim: the helper, "" = rsim-card from PATH */
 };
 
 struct card;
@@ -113,5 +115,6 @@ void card_hex_encode(const uint8_t *in, size_t len, char *out);
 
 /* backends */
 struct card *card_wwand_open(const struct card_conf *conf, const char *rest, int *err);
+struct card *card_rsim_open(const struct card_conf *conf, const char *rest, int *err);
 
 #endif

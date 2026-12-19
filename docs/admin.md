@@ -15,6 +15,10 @@ What runs where:
 
 The steps below need about ten minutes per line.
 
+Without a router: the SIM may also sit in a card reader of the Asterisk
+host (PC/SC, Phoenix, ...), see "A card reader on the host" below. Then
+section 1 is not needed and the line owns the card.
+
 ## 1. On the router
 
 1. wwand 1.10 or later with `wwand-simauth`, and uhttpd with HTTPS and
@@ -22,11 +26,18 @@ The steps below need about ten minutes per line.
 
        apk add wwand-simauth        # opkg install on older images
 
+   Without a certificate (`/etc/uhttpd.crt` missing: uhttpd then does not
+   listen on 443) install `px5g-mbedtls` and restart uhttpd, which makes
+   one. Note its end date: the fingerprint of a new one must go into
+   `tls_sha256`.
+
 2. An rpcd login that may only use `wwand.simauth`. The ACL group
    `wwand-simauth` comes with the package. The password is stored as a
    SHA-512 crypt hash, never in clear text:
 
        pw_hash=$(openssl passwd -6)          # type the password twice
+       # without openssl:
+       #   read -rs password; pw_hash=$(uhttpd -m "$password"); unset password
        uci set rpcd.asterisk=login
        uci set rpcd.asterisk.username=asterisk
        uci set rpcd.asterisk.password="$pw_hash"
@@ -104,7 +115,21 @@ The steps below need about ten minutes per line.
    Everything else is derived from the SIM: the NAI, the ePDG
    (`epdg.epc.mnc<MNC>.mcc<MCC>.pub.3gppnetwork.org`), the IMS domain.
    `epdg =` overrides the ePDG, for an operator whose 3GPP name does not
-   resolve publicly.
+   resolve publicly; `apn`, `ike_proposals`, `esp_proposals` and `dpd`
+   are the other tunnel keys.
+
+   Per SIM, a section with `type = sim` (its first key) matched by a
+   prefix of the IMSI or ICCID sets the same keys for the cards it
+   matches, whichever line they are in:
+
+       [vodafone-de]
+       type = sim
+       imsi = 26202
+       dpd = 30
+
+   The default, then the line's section, then each matching SIM section
+   in file order; `ims-netctl config line0` shows each value in effect
+   with its layer.
 
    And in `[general]`, for `asterisk-ims`:
 
@@ -167,7 +192,20 @@ The steps below need about ten minutes per line.
    The sample's `[line0]` works as it is: everything is derived from the
    SIM and from what the network answers. Its comments name the options
    (the endpoint's name, EXTEN of incoming calls, the country code for
-   national numbers, the ports).
+   national numbers, the ports, the sec-agree algorithms, the SIP timers,
+   the reg event, preconditions).
+
+   The carrier options also come per SIM: a section with `type = sim`
+   and `imsi =` or `iccid =` (a prefix) sets them for the cards it
+   matches, over the line's own. `ims show config` shows each value in
+   effect and its layer:
+
+       line0 (endpoint ims-line0, ports uc 5062/5066 us 5064)
+         pani           IEEE-802.11                      default
+         expires        600                              [line0]
+         sec_ealgs      null                             [telekom-de] (SIM imsi 26201)
+         country_code   49                               from the IMSI's MCC
+         ...
 
 2. The line's PJSIP endpoint:
 
@@ -191,6 +229,11 @@ The steps below need about ten minutes per line.
    Emergency numbers are refused: this line cannot make emergency calls
    (no emergency registration, TS 24.229 5.1.6).
 
+   A caller ID with restricted presentation (CLIR, e.g.
+   `Set(CALLERID(pres)=prohib)`) goes out as an anonymous From with
+   `Privacy: id`; the network still gets the line's identity in
+   P-Preferred-Identity.
+
 4. Load it:
 
        asterisk -rx 'dialplan reload'                   # 'ael reload' for extensions.ael
@@ -206,8 +249,47 @@ The steps below need about ten minutes per line.
 
    The registration is refreshed 10 minutes before it ends, over the
    other client port (TS 33.203 7.4), never on the slot a call still
-   uses; after a tunnel loss the line registers again on its own. AMI:
-   action `IMSShowLines`.
+   uses; earlier when the reg event says the network shortened it. After
+   a tunnel loss the line registers again on its own. A REGISTER without
+   an answer or with a 5xx moves on to the next P-CSCF the tunnel named;
+   a Retry-After of a 500/503 is waited out. AMI: action `IMSShowLines`.
+
+## More lines
+
+Each SIM is a line of its own, with its own tunnel, netns and ports
+(line1 gets the ports 5072/5076/5074, and so on); the lines do not share
+anything but charon. For a second one:
+
+1. On its router: steps 1 to 5 of section 1 (its own login and pin).
+2. `/etc/ims-netd/ims-netd.conf`: a section `[line1]` like `[line0]`, its
+   own password file; `ims-netd -t`, then `systemctl restart ims-netd`
+   (the running lines come back within about a minute).
+3. `res_pjsip_ims.conf`: `[line1]`; `pjsip_ims.conf`: the pair
+   `[ims-line1](ims-endpoint)` / `[ims-line1](ims-aor)` (the sample has
+   it commented out); the dialplan for its calls; then
+   `pjsip reload` and `module reload res_pjsip_ims.so`.
+
+`ims show lines` and `ims-netctl status` list them all.
+
+## A card reader on the host
+
+Instead of a router's modem, a reader on the Asterisk host: `rsim-card`
+(package `rsim-card`, from the same repository; PC/SC needs `pcscd`)
+talks to the reader, ims-netd does the USIM on top.
+
+    apt install rsim-card pcscd
+
+    # /etc/ims-netd/ims-netd.conf
+    [line0]
+    card = rsim:pcsc:0                  ; rsim-card's spec: a PC/SC reader by
+                                        ; index or a part of its name,
+                                        ; phoenix:/dev/ttyUSB0, wbsm:, ...
+
+- The card's PIN must be off: ims-netd sends no PIN, and a card that wants
+  one is reported (`ims-netd -t`: "EF_IMSI needs the PIN").
+- The line owns the card: nothing else may use the reader meanwhile.
+- `rsim_card =` names the helper when it is not in PATH.
+- No `tls_sha256`, `username` or password: they belong to `wwand:`.
 
 ## Debugging
 

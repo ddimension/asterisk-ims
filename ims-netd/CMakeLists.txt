@@ -30,6 +30,10 @@ add_test(NAME nstest_secagree6
 		$<TARGET_FILE:nstest_secagree6> ${CMAKE_CURRENT_BINARY_DIR}/netns6)
 set_tests_properties(nstest_secagree6 PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
 
+add_executable(conf_layers tests/conf_layers.c src/conf.c)
+target_include_directories(conf_layers PRIVATE src)
+add_test(NAME conf_layers COMMAND conf_layers)
+
 add_executable(nstest_flushra tests/nstest_flushra.c)
 target_link_libraries(nstest_flushra imsnet)
 add_test(NAME nstest_flushra
@@ -45,6 +49,7 @@ pkg_check_modules(OPENSSL REQUIRED IMPORTED_TARGET openssl)
 add_library(imscard STATIC
 	src/card.c
 	src/card_wwand.c
+	src/card_rsim.c
 	src/conf.c
 	src/tunnel.c
 	src/vici.c
@@ -66,6 +71,12 @@ add_test(NAME card_wwand
 		$<TARGET_FILE:ims-netd> $<TARGET_FILE:ims-netctl>
 		${CMAKE_CURRENT_SOURCE_DIR}/tests/fake_rpcd.py ${CMAKE_CURRENT_BINARY_DIR}/card-wwand)
 set_tests_properties(card_wwand PROPERTIES TIMEOUT 60)
+
+add_test(NAME card_rsim
+	COMMAND sh ${CMAKE_CURRENT_SOURCE_DIR}/tests/card-rsim-test.sh
+		$<TARGET_FILE:ims-netd> $<TARGET_FILE:ims-netctl>
+		${CMAKE_CURRENT_SOURCE_DIR}/tests/fake_rsim_card.py ${CMAKE_CURRENT_BINARY_DIR}/card-rsim)
+set_tests_properties(card_rsim PROPERTIES TIMEOUT 60)
 
 include(GNUInstallDirs)
 install(TARGETS ims-netd ims-netctl RUNTIME DESTINATION ${CMAKE_INSTALL_SBINDIR})

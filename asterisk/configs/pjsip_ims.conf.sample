@@ -7,10 +7,10 @@
 ; (00... or +...) numbers alike. Incoming: context from-ims, EXTEN is the
 ; line's number (+49...). No transport: res_pjsip_ims sets the line's own.
 
-[ims-line0]
+; The settings of all lines (templates); one pair per line at the end.
+[ims-endpoint](!)
 type = endpoint
 context = from-ims
-aors = ims-line0
 disallow = all
 allow = amrwb, amr, alaw, ulaw
 rtp_ipv6 = yes                  ; the tunnel's inner address is IPv6 (Vodafone
@@ -30,7 +30,18 @@ rewrite_contact = no
 force_rport = no
 rtp_symmetric = no
 
-[ims-line0]
+[ims-aor](!)
 type = aor
-contact = sip:ims-line0.invalid ; placeholder: the request goes to the P-CSCF
 max_contacts = 1
+
+; one pair per line of res_pjsip_ims.conf; the contact is a placeholder:
+; requests go to the P-CSCF
+[ims-line0](ims-endpoint)
+aors = ims-line0
+[ims-line0](ims-aor)
+contact = sip:ims-line0.invalid
+
+;[ims-line1](ims-endpoint)
+;aors = ims-line1
+;[ims-line1](ims-aor)
+;contact = sip:ims-line1.invalid

@@ -62,6 +62,7 @@
 #include "asterisk/rtp_engine.h"
 #include "asterisk/manager.h"
 #include "asterisk/sorcery.h"
+#include "asterisk/callerid.h"
 
 #define CONFIG_FILE "res_pjsip_ims.conf"
 #define CTL_DEFAULT "/run/ims-netd/ctl"
@@ -71,14 +72,43 @@
 #define MMTEL_URN "urn:urn-7:3gpp-service.ims.icsi.mmtel"
 #define MMTEL "urn%3Aurn-7%3A3gpp-service.ims.icsi.mmtel"
 #define ALLOW "INVITE, ACK, CANCEL, BYE, UPDATE, PRACK, MESSAGE, OPTIONS, NOTIFY, REFER, INFO"
-#define REG_EXPIRES 600000
 /* Security-Verify must repeat Security-Server exactly (RFC 3329 2.3.1) */
 #define SEC_MAX 4096
-#define T1_MS 500
-#define T2_MS 4000
 
 static const char *const ALGS[] = { "hmac-sha-1-96", "hmac-md5-96" };
 static const char *const EALGS[] = { "null", "aes-cbc", "des-ede3-cbc" };
+
+/* ---- the carrier options, in layers (docs/plan.md 4) ----------------------
+ * Lowest first: the built-in default (or what the IMSI gives), the line's
+ * section, then each [name] with type = sim whose imsi or iccid prefix
+ * matches the card (file order, the later wins). `ims show config` gives
+ * each value with its layer. The line-only keys (endpoint, exten, ports)
+ * are not among them. */
+enum { O_PANI, O_UA, O_EXPIRES, O_CC, O_ALGS, O_EALGS, O_T1, O_T2, O_REGEVENT, O_PRECOND, O_COUNT };
+
+static const struct {
+	const char *name, *def;
+} OPTS[O_COUNT] = {
+	[O_PANI] = { "pani", "IEEE-802.11" },
+	[O_UA] = { "user_agent", "asterisk-ims" },
+	[O_EXPIRES] = { "expires", "600000" },
+	[O_CC] = { "country_code", "" },
+	[O_ALGS] = { "sec_algs", "hmac-sha-1-96,hmac-md5-96" },
+	[O_EALGS] = { "sec_ealgs", "null,aes-cbc,des-ede3-cbc" },
+	[O_T1] = { "t1", "500" },
+	[O_T2] = { "t2", "4000" },
+	[O_REGEVENT] = { "reg_event", "yes" },
+	[O_PRECOND] = { "preconditions", "yes" },
+};
+
+#define MAX_SIMS 32
+struct sim_ov {
+	char name[64];
+	char imsi[20], iccid[24];     /* prefixes; empty: not matched on */
+	struct ast_variable *vars;
+};
+static struct sim_ov sims[MAX_SIMS];
+static int nsims;
 
 /* ---- configuration and state ------------------------------------------- */
 
@@ -129,6 +159,7 @@ struct resp {
 	char sroute[1024];            /* Service-Route, joined */
 	char to_tag[64];
 	int expires;                  /* our contact's, -1 if none */
+	int retry_after;              /* Retry-After seconds, 0 if none */
 };
 
 struct ims_line {
@@ -141,6 +172,13 @@ struct ims_line {
 	char user_agent[80];
 	int port_us, port_uc[2];
 	int req_expires;              /* the Expires we ask for */
+	int algs[4], nalgs, ealgs[4], nealgs;   /* sec-agree, offered in order */
+	int t1, t2;                   /* SIP timers, ms */
+	int reg_event, precond;
+	char opt[O_COUNT][160];       /* the effective values ... */
+	char origin[O_COUNT][80];     /* ... and their layer */
+	struct ast_variable *vars;    /* the line's section */
+	char iccid[24];
 
 	/* thread */
 	pthread_t thread;
@@ -179,6 +217,9 @@ struct ims_line {
 	struct resp resp;
 
 	int rereg;                    /* network asked for a new registration */
+	int wake;                     /* the timing changed: line_sleep returns */
+	int reg_fail;                 /* why do_register failed: REGF_* */
+	int pcscf_ix, n_pcscf;        /* the P-CSCF in use of the tunnel's list */
 	int nc;
 	unsigned char res[16];
 	size_t res_len;
@@ -443,18 +484,19 @@ struct sec_entry {
 	double q;
 };
 
-static int alg_ok(const char *a, const char *const *list, int n)
+/* whether a is among what the line offers (indices into list) */
+static int alg_offered(const char *a, const char *const *list, const int *ix, int n)
 {
 	int i;
 
 	for (i = 0; i < n; i++)
-		if (!strcasecmp(a, list[i]))
+		if (!strcasecmp(a, list[ix[i]]))
 			return 1;
 	return 0;
 }
 
 /* the best acceptable ipsec-3gpp entry */
-static int sec_choose(const char *raw, struct sec_entry *best)
+static int sec_choose(const struct ims_line *l, const char *raw, struct sec_entry *best)
 {
 	char *copy = ast_strdupa(raw), *e, *save = NULL;
 	int found = 0;
@@ -494,8 +536,9 @@ static int sec_choose(const char *raw, struct sec_entry *best)
 			else if (!strcasecmp(p, "mod") && strcasecmp(v, "trans"))
 				bad = 1;
 		}
-		if (bad || have != 15 || !x.spi_c || !x.spi_s || x.port_c == x.port_s || !alg_ok(x.alg, ALGS, ARRAY_LEN(ALGS))
-		    || !alg_ok(x.ealg, EALGS, ARRAY_LEN(EALGS)))
+		if (bad || have != 15 || !x.spi_c || !x.spi_s || x.port_c == x.port_s
+		    || !alg_offered(x.alg, ALGS, l->algs, l->nalgs)
+		    || !alg_offered(x.ealg, EALGS, l->ealgs, l->nealgs))
 			continue;
 		if (!found || x.q > best->q) {
 			*best = x;
@@ -600,7 +643,7 @@ static int exchange_ex(struct ims_line *l, int fd, int dport, const char *buf, c
 {
 	struct sockaddr_storage ss = { 0 };
 	socklen_t sl;
-	int wait = T1_MS, total = 0;
+	int wait = l->t1, total = 0;
 	struct timespec ts;
 
 	if (l->af == AF_INET6) {
@@ -646,7 +689,7 @@ static int exchange_ex(struct ims_line *l, int fd, int dport, const char *buf, c
 		}
 		ast_mutex_unlock(&l->lock);
 		total += wait;
-		wait = wait * 2 > T2_MS ? T2_MS : wait * 2;
+		wait = wait * 2 > l->t2 ? l->t2 : wait * 2;
 	}
 	ast_mutex_lock(&l->lock);
 	l->wait_branch[0] = '\0';
@@ -657,7 +700,7 @@ static int exchange_ex(struct ims_line *l, int fd, int dport, const char *buf, c
 /* our Contact: U:port_us, +sip.instance, the MMTel ICSI; expires < 0: none */
 static int exchange(struct ims_line *l, int fd, int dport, const char *buf, const char *branch)
 {
-	return exchange_ex(l, fd, dport, buf, branch, 0, 64 * T1_MS);
+	return exchange_ex(l, fd, dport, buf, branch, 0, 64 * l->t1);
 }
 
 static void contact_hdr(struct ims_line *l, char *out, size_t len, int expires)
@@ -726,11 +769,11 @@ static void build_register(struct ims_line *l, char *buf, size_t len, int n, int
 	hostport(l->inner, l->port_us, via, sizeof(via));
 	contact_hdr(l, ct, sizeof(ct), expires);
 	sc[0] = '\0';
-	for (a = 0; a < ARRAY_LEN(ALGS); a++)
-		for (e = 0; e < ARRAY_LEN(EALGS); e++)
+	for (a = 0; a < (size_t)l->nalgs; a++)
+		for (e = 0; e < (size_t)l->nealgs && o < sizeof(sc); e++)
 			o += snprintf(sc + o, sizeof(sc) - o,
 				"%sipsec-3gpp;alg=%s;ealg=%s;mod=trans;prot=esp;spi-c=%u;spi-s=%u;port-c=%d;port-s=%d",
-				o ? ", " : "", ALGS[a], EALGS[e], l->sa[n].spi_uc, l->sa[n].spi_us,
+				o ? ", " : "", ALGS[l->algs[a]], EALGS[l->ealgs[e]], l->sa[n].spi_uc, l->sa[n].spi_us,
 				l->sa[n].port_uc, l->port_us);
 	l->cseq++;
 	snprintf(buf, len,
@@ -923,9 +966,10 @@ static int line_sleep(struct ims_line *l, int seconds)
 	ast_mutex_lock(&l->lock);
 	clock_gettime(CLOCK_REALTIME, &ts);
 	ts.tv_sec += seconds;
-	while (!l->stop && !l->rereg)
+	while (!l->stop && !l->rereg && !l->wake)
 		if (ast_cond_timedwait(&l->cond, &l->lock, &ts) == ETIMEDOUT)
 			break;
+	l->wake = 0;
 	ast_mutex_unlock(&l->lock);
 	return l->stop;
 }
@@ -956,20 +1000,125 @@ static int tunnel_info(struct ims_line *l, char *inner, size_t ilen, char *pcscf
 		ast_copy_string(inner, *af == AF_INET6 ? v6 : v4, ilen);
 		if (!*inner || !strcmp(inner, "-"))
 			return -1;
-		pcscf[0] = '\0';
-		for (p = strtok_r(pc, ",", &s2); p; p = strtok_r(NULL, ",", &s2))
-			if ((strchr(p, ':') != NULL) == (*af == AF_INET6)) {
-				ast_copy_string(pcscf, p, plen);
-				break;
-			}
-		return *pcscf ? 0 : -1;
+		/* the P-CSCFs of the inner address's family; the one in use is
+		 * pcscf_ix of them, round robin (failover in line_thread) */
+		{
+			char fam[8][64];
+			int nf = 0;
+
+			for (p = strtok_r(pc, ",", &s2); p && nf < 8; p = strtok_r(NULL, ",", &s2))
+				if ((strchr(p, ':') != NULL) == (*af == AF_INET6))
+					ast_copy_string(fam[nf++], p, sizeof(fam[0]));
+			l->n_pcscf = nf;
+			if (!nf)
+				return -1;
+			ast_copy_string(pcscf, fam[l->pcscf_ix % nf], plen);
+		}
+		return 0;
 	}
 	return -1;
 }
 
+/* a list of names out of `list`, as indices; 0 when one is unknown */
+static int alg_list(const char *v, const char *const *list, int nlist, int *ix, int max)
+{
+	char *copy = ast_strdupa(v), *t, *save = NULL;
+	int n = 0;
+
+	for (t = strtok_r(copy, ", ", &save); t; t = strtok_r(NULL, ", ", &save)) {
+		int i;
+
+		for (i = 0; i < nlist && strcasecmp(t, list[i]); i++)
+			;
+		if (i == nlist || n >= max)
+			return 0;
+		ix[n++] = i;
+	}
+	return n;
+}
+
+static int set_opt(struct ims_line *l, int o, const char *v, const char *origin)
+{
+	char tmp[160];
+	int n, ix[4];
+
+	switch (o) {
+	case O_EXPIRES:
+	case O_T1:
+	case O_T2:
+		n = atoi(v);
+		if ((o == O_EXPIRES && n < 60) || (o != O_EXPIRES && (n < 50 || n > 60000)))
+			return -1;
+		break;
+	case O_ALGS:
+		if (!alg_list(v, ALGS, ARRAY_LEN(ALGS), ix, 4))
+			return -1;
+		break;
+	case O_EALGS:
+		if (!alg_list(v, EALGS, ARRAY_LEN(EALGS), ix, 4))
+			return -1;
+		break;
+	}
+	ast_copy_string(tmp, v, sizeof(tmp));
+	ast_copy_string(l->opt[o], tmp, sizeof(l->opt[o]));
+	ast_copy_string(l->origin[o], origin, sizeof(l->origin[o]));
+	return 0;
+}
+
+static int prefix_of(const char *pfx, const char *s)
+{
+	return *pfx && *s && !strncmp(s, pfx, strlen(pfx));
+}
+
+/* the layers for this card (imsi/iccid empty before the identity is known)
+ * into opt/origin and the fields the line works with; under l->lock */
+static void resolve_opts(struct ims_line *l, const char *imsi, const char *iccid)
+{
+	struct ast_variable *v;
+	int o, i;
+
+	for (o = 0; o < O_COUNT; o++)
+		set_opt(l, o, OPTS[o].def, "default");
+	for (i = -1; i < nsims; i++) {
+		char origin[80];
+
+		if (i < 0) {
+			v = l->vars;
+			snprintf(origin, sizeof(origin), "[%s]", l->name);
+		} else {
+			if (!prefix_of(sims[i].imsi, imsi) && !prefix_of(sims[i].iccid, iccid))
+				continue;
+			v = sims[i].vars;
+			snprintf(origin, sizeof(origin), "[%s] (SIM %s %s)", sims[i].name,
+				*sims[i].imsi ? "imsi" : "iccid", *sims[i].imsi ? sims[i].imsi : sims[i].iccid);
+		}
+		for (; v; v = v->next)
+			for (o = 0; o < O_COUNT; o++)
+				if (!strcasecmp(v->name, OPTS[o].name) && set_opt(l, o, v->value, origin))
+					ast_log(LOG_WARNING, "%s %s: bad %s = %s, kept %s\n", CONFIG_FILE, origin,
+						v->name, v->value, l->opt[o]);
+	}
+	if (!*l->opt[O_CC] && *imsi) {
+		cc_from_mcc(imsi, l->opt[O_CC], sizeof(l->opt[O_CC]));
+		ast_copy_string(l->origin[O_CC], "from the IMSI's MCC", sizeof(l->origin[O_CC]));
+	}
+	ast_copy_string(l->pani, l->opt[O_PANI], sizeof(l->pani));
+	ast_copy_string(l->user_agent, l->opt[O_UA], sizeof(l->user_agent));
+	ast_copy_string(l->cc, l->opt[O_CC], sizeof(l->cc));
+	l->req_expires = atoi(l->opt[O_EXPIRES]);
+	l->t1 = atoi(l->opt[O_T1]);
+	l->t2 = atoi(l->opt[O_T2]);
+	if (l->t2 < l->t1)
+		l->t2 = l->t1;
+	l->nalgs = alg_list(l->opt[O_ALGS], ALGS, ARRAY_LEN(ALGS), l->algs, 4);
+	l->nealgs = alg_list(l->opt[O_EALGS], EALGS, ARRAY_LEN(EALGS), l->ealgs, 4);
+	l->reg_event = ast_true(l->opt[O_REGEVENT]);
+	l->precond = ast_true(l->opt[O_PRECOND]);
+}
+
 static int load_identity(struct ims_line *l)
 {
-	char req[64], ans[512], imsi[20], md[8], imei[24];
+	char req[64], ans[512], imsi[20], md[8], imei[24], iccid[24] = "";
 	char mcc[4], mnc[4];
 	int r, mnc_digits;
 
@@ -985,6 +1134,7 @@ static int load_identity(struct ims_line *l)
 		return -1;
 	}
 	kv(ans, "imei", imei, sizeof(imei));
+	kv(ans, "iccid", iccid, sizeof(iccid));
 	mnc_digits = atoi(md) == 3 ? 3 : 2;
 	snprintf(mcc, sizeof(mcc), "%.3s", imsi);
 	snprintf(mnc, sizeof(mnc), "%s%.*s", mnc_digits == 2 ? "0" : "", mnc_digits, imsi + 3);
@@ -996,8 +1146,8 @@ static int load_identity(struct ims_line *l)
 	l->instance[0] = '\0';
 	if (strlen(imei) >= 14 && strspn(imei, "0123456789") == strlen(imei))
 		snprintf(l->instance, sizeof(l->instance), "urn:gsma:imei:%.8s-%.6s-0", imei, imei + 8);
-	if (ast_strlen_zero(l->cc))
-		cc_from_mcc(imsi, l->cc, sizeof(l->cc));
+	ast_copy_string(l->iccid, iccid, sizeof(l->iccid));
+	resolve_opts(l, imsi, iccid);
 	ast_mutex_unlock(&l->lock);
 	return 0;
 }
@@ -1114,6 +1264,15 @@ static int slot_open(struct ims_line *l, int n)
  *   200 to a refresh without a challenge: slot cur stays.
  * Returns 0 when registered.
  */
+/* why a REGISTER failed: no answer and 5xx try another P-CSCF (TS 24.229
+ * 5.1.1.2, wwand-ims sipd/line_ue.uc pcscf_failed); a 4xx is about us */
+enum { REGF_OTHER, REGF_TIMEOUT, REGF_5XX };
+
+static int reg_fail_of(const struct ims_line *l)
+{
+	return l->resp.code >= 500 && l->resp.code < 600 ? REGF_5XX : REGF_OTHER;
+}
+
 static int do_register(struct ims_line *l, int n)
 {
 	char buf[6144], auth[1024], branch[32], rand_hex[33], autn_hex[33];
@@ -1122,6 +1281,7 @@ static int do_register(struct ims_line *l, int n)
 	int v = l->cur, fd, port, r, attempt, rlen;
 	struct sec_entry se;
 
+	l->reg_fail = REGF_OTHER;
 	if (slot_open(l, n))
 		return -1;
 
@@ -1138,6 +1298,7 @@ static int do_register(struct ims_line *l, int n)
 	port = v < 0 ? 5060 : l->sa[v].port_ps;
 	if (exchange(l, fd, port, buf, branch)) {
 		set_detail(l, LS_REGISTERING, "no answer to REGISTER");
+		l->reg_fail = REGF_TIMEOUT;
 		return -1;
 	}
 	if (v >= 0 && l->resp.code >= 200 && l->resp.code < 300) {
@@ -1149,6 +1310,7 @@ static int do_register(struct ims_line *l, int n)
 	for (attempt = 0; attempt < 2; attempt++) {
 		if (l->resp.code != 401 || !l->resp.chal) {
 			set_detail(l, LS_REGISTERING, "REGISTER: %d %s", l->resp.code, l->resp.reason);
+			l->reg_fail = reg_fail_of(l);
 			return -1;
 		}
 		if (strcasecmp(l->resp.algorithm, "AKAv1-MD5")) {
@@ -1159,7 +1321,7 @@ static int do_register(struct ims_line *l, int n)
 			set_detail(l, LS_REGISTERING, "Security-Server longer than %d characters", SEC_MAX - 1);
 			return -1;
 		}
-		if (sec_choose(l->resp.server, &se)) {
+		if (sec_choose(l, l->resp.server, &se)) {
 			set_detail(l, LS_REGISTERING, "no acceptable Security-Server");
 			return -1;
 		}
@@ -1193,6 +1355,7 @@ static int do_register(struct ims_line *l, int n)
 			build_register(l, buf, sizeof(buf), n, v, l->req_expires, auth, branch);
 			if (exchange(l, fd, port, buf, branch)) {
 				set_detail(l, LS_REGISTERING, "no answer to REGISTER (AUTS)");
+				l->reg_fail = REGF_TIMEOUT;
 				return -1;
 			}
 		}
@@ -1222,10 +1385,12 @@ static int do_register(struct ims_line *l, int n)
 	build_register(l, buf, sizeof(buf), n, n, l->req_expires, auth, branch);
 	if (exchange(l, l->sa[n].fd_uc, l->sa[n].port_ps, buf, branch)) {
 		set_detail(l, LS_REGISTERING, "no answer to the protected REGISTER");
+		l->reg_fail = REGF_TIMEOUT;
 		return -1;
 	}
 	if (l->resp.code < 200 || l->resp.code >= 300) {
 		set_detail(l, LS_REGISTERING, "protected REGISTER: %d %s", l->resp.code, l->resp.reason);
+		l->reg_fail = reg_fail_of(l);
 		return -1;
 	}
 	take_registration(l);
@@ -1319,7 +1484,7 @@ static void do_subscribe(struct ims_line *l)
 static void *line_thread(void *data)
 {
 	struct ims_line *l = data;
-	int backoff = 5, netd_silent = 0;
+	int backoff = 5, netd_silent = 0, pc_tries = 0;
 
 	while (!l->stop) {
 		char inner[64], pcscf[64];
@@ -1330,6 +1495,12 @@ static void *line_thread(void *data)
 			line_sleep(l, 3);
 		if (l->stop)
 			break;
+		/* a new tunnel brings its own P-CSCF list: start at its first */
+		if (strcmp(inner, l->inner) && l->pcscf_ix) {
+			l->pcscf_ix = 0;
+			pc_tries = 0;
+			continue;
+		}
 		if (load_identity(l)) {
 			line_sleep(l, backoff);
 			continue;
@@ -1359,13 +1530,30 @@ static void *line_thread(void *data)
 		}
 		set_detail(l, LS_REGISTERING, "REGISTER");
 		if (do_register(l, 0)) {
+			int wait = backoff, retry_after = l->resp.retry_after;
+
 			LOG(LOG_WARNING, l, "registration failed: %s", l->detail);
 			line_teardown(l);
-			line_sleep(l, backoff);
+			/* no answer or a server error: the next P-CSCF of the list,
+			 * at once until each was tried, then the backoff */
+			if (l->reg_fail != REGF_OTHER && l->n_pcscf > 1) {
+				l->pcscf_ix = (l->pcscf_ix + 1) % l->n_pcscf;
+				if (++pc_tries < l->n_pcscf) {
+					LOG(LOG_NOTICE, l, "trying P-CSCF %d of %d", l->pcscf_ix + 1, l->n_pcscf);
+					line_sleep(l, 2);
+					continue;
+				}
+				pc_tries = 0;
+			}
+			/* 500/503 with Retry-After: not before then (RFC 3261 21.5) */
+			if (l->reg_fail == REGF_5XX && retry_after > wait)
+				wait = retry_after;
+			line_sleep(l, wait);
 			backoff = backoff < 300 ? backoff * 2 : 300;
 			continue;
 		}
 		backoff = 5;
+		pc_tries = 0;
 		{
 			char m[200];
 
@@ -1373,7 +1561,8 @@ static void *line_thread(void *data)
 			set_detail(l, LS_REGISTERED, "%s, %d s", m, l->expires);
 			LOG(LOG_NOTICE, l, "registered as %s for %d s (P-CSCF %s)", m, l->expires, l->pcscf);
 		}
-		do_subscribe(l);
+		if (l->reg_event)
+			do_subscribe(l);
 
 		/* registered: refresh before expiry, follow the tunnel */
 		while (!l->stop) {
@@ -1401,7 +1590,7 @@ static void *line_thread(void *data)
 			netd_silent = 0;
 			/* the reg event: renewed before it ends, after the network
 			 * ended it, and in the slot of a new registration */
-			if (time(NULL) >= l->sub_until - 60 || l->sub_slot != l->cur)
+			if (l->reg_event && (time(NULL) >= l->sub_until - 60 || l->sub_slot != l->cur))
 				do_subscribe(l);
 			if (ti || strcmp(in2, l->inner) || strcmp(pc2, l->pcscf)) {
 				LOG(LOG_NOTICE, l, "tunnel changed or down: registering again");
@@ -1425,7 +1614,10 @@ static void *line_thread(void *data)
 
 						ast_copy_string(why, l->detail, sizeof(why));
 						set_detail(l, LS_REGISTERED, "refresh failed, retrying: %s", why);
-						line_sleep(l, 30);
+						/* Retry-After, as long as the registration lasts */
+						line_sleep(l, l->reg_fail == REGF_5XX && l->resp.retry_after > 30
+							&& elapsed + l->resp.retry_after + 30 < l->expires - 30
+							? l->resp.retry_after : 30);
 						continue;
 					}
 					break;
@@ -1504,6 +1696,11 @@ static void fill_resp(struct ims_line *l, pjsip_rx_data *rdata)
 	}
 	if (r->expires < 0 && (eh = pjsip_msg_find_hdr(msg, PJSIP_H_EXPIRES, NULL)))
 		r->expires = eh->ivalue;
+	{
+		pjsip_retry_after_hdr *ra = pjsip_msg_find_hdr(msg, PJSIP_H_RETRY_AFTER, NULL);
+
+		r->retry_after = ra && ra->ivalue > 0 ? (ra->ivalue > 3600 ? 3600 : (int)ra->ivalue) : 0;
+	}
 }
 
 static pj_bool_t ims_on_rx_response(pjsip_rx_data *rdata)
@@ -1565,7 +1762,14 @@ static int xml_attr(const char *tag, const char *end, const char *name, char *ou
  * <registration> of our IMPU is terminated, or in it our own <contact>
  * (its <uri> carries our IMSI as user and port_us) is.
  */
-static int reginfo_terminated(const struct ims_line *l, const char *x)
+/* what a reginfo document says about our binding (RFC 3680, TS 24.229
+ * 5.1.1.3; wwand-ims ue/regevent.uc fate()): 0 nothing for us, 1 terminated
+ * (the IMPU's registration or our contact), 2 shortened to *expires seconds
+ * (re-authenticate before then). Another contact of the subscriber is not
+ * ours to act on. */
+#define REG_TERMINATED 1
+#define REG_SHORTENED  2
+static int reginfo_fate(const struct ims_line *l, const char *x, int *expires)
 {
 	const char *reg, *rend;
 	char v[256], port[16];
@@ -1582,7 +1786,7 @@ static int reginfo_terminated(const struct ims_line *l, const char *x)
 		if (xml_attr(reg, tend, "aor", v, sizeof(v)) || strcasecmp(v, l->impu))
 			continue;
 		if (!xml_attr(reg, tend, "state", v, sizeof(v)) && !strcmp(v, "terminated"))
-			return 1;
+			return REG_TERMINATED;
 		for (c = memmem(tend, rend - tend, "<contact", 8); c && c < rend;
 		     c = memmem(cend, rend - cend, "<contact", 8)) {
 			const char *ctend = memchr(c, '>', rend - c), *u, *ue;
@@ -1592,16 +1796,76 @@ static int reginfo_terminated(const struct ims_line *l, const char *x)
 			cend = memmem(ctend, rend - ctend, "</contact>", 10);
 			if (!cend)
 				cend = rend;
-			if (xml_attr(c, ctend, "state", v, sizeof(v)) || strcmp(v, "terminated"))
-				continue;
 			u = memmem(ctend, cend - ctend, "<uri>", 5);
 			ue = u ? memmem(u, cend - u, "</uri>", 6) : NULL;
-			if (u && ue && memmem(u, ue - u, l->imsi, strlen(l->imsi))
-			    && memmem(u, ue - u, port, strlen(port)))
-				return 1;
+			if (!u || !ue || !memmem(u, ue - u, l->imsi, strlen(l->imsi))
+			    || !memmem(u, ue - u, port, strlen(port)))
+				continue;
+			if (!xml_attr(c, ctend, "state", v, sizeof(v)) && !strcmp(v, "terminated"))
+				return REG_TERMINATED;
+			if (!xml_attr(c, ctend, "event", v, sizeof(v)) && !strcmp(v, "shortened")) {
+				char e[16];
+				long n;
+
+				if (xml_attr(c, ctend, "expires", e, sizeof(e)))
+					continue;
+				n = strtol(e, NULL, 10);
+				*expires = n < 1 ? 1 : n > 86400 ? 86400 : (int)n;
+				return REG_SHORTENED;
+			}
 		}
 	}
 	return 0;
+}
+
+static pjsip_module ims_module;
+/* an initial INVITE whose Require: precondition we took (precondition_take) */
+#define PRE_MARK "X-Asterisk-IMS-Precondition"
+
+/* ---- preconditions (RFC 3312, TS 24.229 6.1.2; wwand-ims ue/call.uc) ------
+ * An MT INVITE may require them. Over WLAN our segment has its resources at
+ * once (no bearer to wait for): the answer goes in a reliable 183 with
+ * curr local sendrecv, the network tells with an UPDATE when its segment is
+ * up, and the 180 follows once both are. pjsip knows no "precondition": it
+ * is taken out of Require here and the flow is done in the supplement. */
+
+/* whether an SDP text reports its sender's segment as up */
+static int qos_local_up(const char *sdp, size_t len)
+{
+	return sdp && memmem(sdp, len, "a=curr:qos local sendrecv", 25) != NULL;
+}
+
+/* an initial INVITE requiring precondition with an offer that has qos lines:
+ * the option comes out of Require (else pjsip answers 420); 1 when taken */
+static int precondition_take(pjsip_rx_data *rdata)
+{
+	pjsip_msg *msg = rdata->msg_info.msg;
+	pjsip_require_hdr *rq = NULL, *next;
+	pj_str_t pre = pj_str("precondition");
+	int taken = 0;
+
+	if (!msg->body || !msg->body->len
+	    || !memmem(msg->body->data, msg->body->len, ":qos ", 5))
+		return 0;
+	for (rq = pjsip_msg_find_hdr(msg, PJSIP_H_REQUIRE, NULL); rq; rq = next) {
+		unsigned k, j;
+
+		next = pjsip_msg_find_hdr(msg, PJSIP_H_REQUIRE, rq->next);
+		for (k = 0, j = 0; k < rq->count; k++) {
+			if (!pj_stricmp(&rq->values[k], &pre)) {
+				taken = 1;
+				continue;
+			}
+			rq->values[j++] = rq->values[k];
+		}
+		rq->count = j;
+		if (!rq->count) {
+			if (rdata->msg_info.require == rq)
+				rdata->msg_info.require = next;
+			pj_list_erase(rq);
+		}
+	}
+	return taken;
 }
 
 /* requests of the network: OPTIONS and our reg event's NOTIFY are answered
@@ -1629,6 +1893,16 @@ static pj_bool_t ims_on_rx_request(pjsip_rx_data *rdata)
 		pjsip_uri *ru = rdata->msg_info.msg->line.req.uri;
 		const char *user = !ast_strlen_zero(l->exten) ? l->exten : l->number;
 
+		/* the mark is a header: the distributor clones the message for the
+		 * session, endpt_info stays behind */
+		if (l->precond && precondition_take(rdata)) {
+			pj_str_t hn = pj_str((char *)PRE_MARK), hv = pj_str("1");
+			pjsip_generic_string_hdr *h = pjsip_generic_string_hdr_create(rdata->tp_info.pool, &hn, &hv);
+
+			if (h)
+				pjsip_msg_add_hdr(rdata->msg_info.msg, (pjsip_hdr *)h);
+		}
+
 		if ((PJSIP_URI_SCHEME_IS_SIP(ru) || PJSIP_URI_SCHEME_IS_SIPS(ru)) && !ast_strlen_zero(user)) {
 			pjsip_sip_uri *u = pjsip_uri_get_uri(ru);
 
@@ -1640,7 +1914,7 @@ static pj_bool_t ims_on_rx_request(pjsip_rx_data *rdata)
 		pj_str_t ssn = pj_str("Subscription-State");
 		pjsip_hdr *ss = pjsip_msg_find_hdr_by_name(rdata->msg_info.msg, &ssn, NULL);
 		char ssv[128] = "";
-		int ended = 0;
+		int fate = 0, short_exp = 0;
 
 		if (ss)
 			hdr_value(ss, ssv, sizeof(ssv));
@@ -1651,15 +1925,24 @@ static pj_bool_t ims_on_rx_request(pjsip_rx_data *rdata)
 				memcpy(x, b->data, b->len);
 				x[b->len] = '\0';
 				ast_mutex_lock(&l->lock);
-				ended = *l->impu && *l->imsi && reginfo_terminated(l, x);
+				if (*l->impu && *l->imsi)
+					fate = reginfo_fate(l, x, &short_exp);
 				ast_mutex_unlock(&l->lock);
 				ast_free(x);
 			}
 		}
 		ast_mutex_lock(&l->lock);
-		if (ended) {
+		if (fate == REG_TERMINATED) {
 			ast_log(LOG_NOTICE, "[%s] reg event: the network ended the registration\n", l->name);
 			l->rereg = 1;
+			ast_cond_broadcast(&l->cond);
+		} else if (fate == REG_SHORTENED && l->state == LS_REGISTERED) {
+			/* the refresh at half of what is left, as wwand-ims does */
+			ast_log(LOG_NOTICE, "[%s] reg event: registration shortened to %d s, "
+				"refreshing in %d s\n", l->name, short_exp, short_exp > 1 ? short_exp / 2 : 1);
+			l->registered_at = time(NULL);
+			l->expires = short_exp;
+			l->wake = 1;
 			ast_cond_broadcast(&l->cond);
 		}
 		if (strstr(ssv, "terminated")) {
@@ -1881,6 +2164,197 @@ static const struct ast_datastore_info slot_info = {
 	.type = "ims_line_slot",
 };
 
+/* a call with preconditions: the state of the peer's segment, and where
+ * our responses are */
+struct pre_state {
+	int remote;                   /* the peer's segment is up */
+	int sent183;                  /* our answer went in the 183 */
+	int rung;                     /* a 180 went out */
+	int answer_held;              /* Asterisk answered: our 200 waits for the peer */
+	int ring_queued;
+};
+
+static const struct ast_datastore_info pre_info = {
+	.type = "ims_pre",
+	.destroy = ast_free_ptr,
+};
+
+static struct pre_state *pre_get(struct ast_sip_session *session)
+{
+	struct ast_datastore *ds = ast_sip_session_get_datastore(session, "ims_pre");
+	struct pre_state *p = ds ? ds->data : NULL;
+
+	ao2_cleanup(ds);
+	return p;
+}
+
+static void add_qos(pj_pool_t *pool, pjmedia_sdp_session *sdp, int remote)
+{
+	unsigned i;
+
+	for (i = 0; i < sdp->media_count; i++) {
+		pjmedia_sdp_media *m = sdp->media[i];
+		const char *v[4];
+		unsigned k, n = 0;
+
+		if (!m->desc.port || pjmedia_sdp_media_find_attr2(m, "curr", NULL))
+			continue;
+		v[n++] = "qos local sendrecv";
+		v[n++] = remote ? "qos remote sendrecv" : "qos remote none";
+		for (k = 0; k < n && m->attr_count < PJMEDIA_MAX_SDP_ATTR; k++) {
+			pj_str_t x = pj_str((char *)v[k]);
+
+			m->attr[m->attr_count++] = pjmedia_sdp_attr_create(pool, "curr", &x);
+		}
+		{
+			static const char *const des[] = { "qos mandatory local sendrecv", "qos mandatory remote sendrecv" };
+
+			for (k = 0; k < 2 && m->attr_count < PJMEDIA_MAX_SDP_ATTR; k++) {
+				pj_str_t x = pj_str((char *)des[k]);
+
+				m->attr[m->attr_count++] = pjmedia_sdp_attr_create(pool, "des", &x);
+			}
+		}
+		/* ask the peer to tell when its segment is up */
+		if (!remote && m->attr_count < PJMEDIA_MAX_SDP_ATTR) {
+			pj_str_t x = pj_str("qos remote sendrecv");
+
+			m->attr[m->attr_count++] = pjmedia_sdp_attr_create(pool, "conf", &x);
+		}
+	}
+}
+
+static int pre_ring_task(void *data)
+{
+	struct ast_sip_session *session = data;
+	pjsip_inv_session *inv = session->inv_session;
+	struct pre_state *p = pre_get(session);
+	pjsip_tx_data *tdata;
+
+	if (p && (p->answer_held || !p->rung) && inv && inv->state == PJSIP_INV_STATE_EARLY
+	    && pjsip_inv_answer(inv, p->answer_held ? 200 : 180, NULL, NULL, &tdata) == PJ_SUCCESS) {
+		int held = p->answer_held;
+
+		ast_sip_session_send_response(session, tdata);
+		p->answer_held = 0;
+		p->rung = p->rung || !held;
+	}
+	if (p)
+		p->ring_queued = 0;
+	ao2_ref(session, -1);
+	return 0;
+}
+
+/* requests to a session: an initial INVITE with preconditions gets its
+ * state; an UPDATE may bring the news that the peer's segment is up */
+static int session_incoming(struct ast_sip_session *session, pjsip_rx_data *rdata)
+{
+	pjsip_msg *msg = rdata->msg_info.msg;
+	pjsip_method *m = &msg->line.req.method;
+	struct pre_state *p;
+
+	pj_str_t mark = pj_str((char *)PRE_MARK);
+	pjsip_hdr *mh = m->id == PJSIP_INVITE_METHOD ? pjsip_msg_find_hdr_by_name(msg, &mark, NULL) : NULL;
+
+	if (mh)
+		pj_list_erase(mh);
+	if (mh && !pre_get(session)) {
+		struct ast_datastore *ds = ast_sip_session_alloc_datastore(&pre_info, "ims_pre");
+
+		if (ds && (ds->data = ast_calloc(1, sizeof(struct pre_state)))) {
+			p = ds->data;
+			p->remote = msg->body && qos_local_up(msg->body->data, msg->body->len);
+			ast_sip_session_add_datastore(session, ds);
+			ast_debug(1, "preconditions: in use, the peer's segment %s\n", p->remote ? "up" : "not yet up");
+		}
+		ao2_cleanup(ds);
+		return 0;
+	}
+	if ((p = pre_get(session)) && msg->body && msg->body->len
+	    && (m->id == PJSIP_OTHER_METHOD || m->id == PJSIP_INVITE_METHOD)
+	    && qos_local_up(msg->body->data, msg->body->len)) {
+		if (!p->remote)
+			ast_debug(1, "preconditions: the peer's segment is up\n");
+		p->remote = 1;
+	}
+	return 0;
+}
+
+/* our responses in a call with preconditions: the first answer in a 183
+ * with Require: precondition; qos lines on each SDP; the 180 once both
+ * segments are up */
+static void pre_response(struct ast_sip_session *session, pjsip_tx_data *tdata)
+{
+	struct pre_state *p = pre_get(session);
+	pjsip_cseq_hdr *cs = PJSIP_MSG_CSEQ_HDR(tdata->msg);
+	int code = tdata->msg->line.status.code;
+	pjsip_msg_body *b = tdata->msg->body;
+	int sdp = b && !pj_stricmp2(&b->content_type.subtype, "sdp") && b->data;
+
+	if (!p || !cs)
+		return;
+	/* Asterisk answered before the preconditions are met: a 183 (with the
+	 * answer) now, the 200 once the peer's segment is up (pre_ring_task) */
+	if (cs->method.id == PJSIP_INVITE_METHOD && code >= 200 && code < 300 && !p->remote) {
+		tdata->msg->line.status.code = 183;
+		tdata->msg->line.status.reason = pj_str("Session Progress");
+		p->sent183 = 1;
+		p->answer_held = 1;
+		code = 183;
+		if (sdp)
+			add_hdr_always(tdata, "Require", "precondition");
+	} else if (cs->method.id == PJSIP_INVITE_METHOD && code > 100 && code < 200) {
+		if (sdp && !p->sent183 && !p->remote) {
+			tdata->msg->line.status.code = 183;
+			tdata->msg->line.status.reason = pj_str("Session Progress");
+			p->sent183 = 1;
+		} else if (code == 180 && !p->remote) {
+			/* no alerting before the preconditions are met (RFC 3312 5.1):
+			 * a 183 now, the 180 once the peer's segment is up */
+			tdata->msg->line.status.code = 183;
+			tdata->msg->line.status.reason = pj_str("Session Progress");
+		} else if (code == 180) {
+			p->rung = 1;
+		}
+		if (sdp)
+			add_hdr_always(tdata, "Require", "precondition");
+	}
+	if (sdp)
+		add_qos(tdata->pool, b->data, p->remote);
+	/* the answer to the peer's UPDATE (or PRACK) that has it up: ring */
+	if (code >= 200 && code < 300 && cs->method.id != PJSIP_INVITE_METHOD
+	    && p->remote && p->sent183 && (p->answer_held || !p->rung) && !p->ring_queued
+	    && session->inv_session && session->inv_session->state == PJSIP_INV_STATE_EARLY) {
+		p->ring_queued = 1;
+		if (ast_sip_push_task(session->serializer, pre_ring_task, ao2_bump(session))) {
+			p->ring_queued = 0;
+			ao2_ref(session, -1);
+		}
+	}
+}
+
+/* the caller's presentation, as res_pjsip_session's set_from_header reads
+ * it: session->id of an outgoing session is the endpoint's own */
+static int caller_restricted(struct ast_sip_session *session)
+{
+	struct ast_party_id id;
+	int r;
+
+	if (!session->channel)
+		return 0;
+	ast_party_id_init(&id);
+	ast_channel_lock(session->channel);
+	{
+		struct ast_party_id eff = ast_channel_connected_effective_id(session->channel);
+
+		ast_party_id_copy(&id, &eff);
+	}
+	ast_channel_unlock(session->channel);
+	r = (ast_party_id_presentation(&id) & AST_PRES_RESTRICTION) != AST_PRES_ALLOWED;
+	ast_party_id_free(&id);
+	return r;
+}
+
 static void session_begin(struct ast_sip_session *session)
 {
 	struct ims_line *l;
@@ -2073,7 +2547,182 @@ static void swap_rtp(struct ims_line *l, struct ast_sip_session_media_state *ms)
 }
 
 /* the SDP's addresses: the inner address */
-static void sdp_rewrite(struct ims_line *l, pjsip_tx_data *tdata)
+/* ---- b=AS, ptime (wwand-ims ue/call.uc audio_as) -------------------------
+ * The P-CSCF sizes the voice bearer from b=AS (TS 29.213 6.3): it has to
+ * cover the codec at the highest rate its fmtp allows, with the IP, UDP and
+ * RTP headers of a 20 ms packet (40 bytes over IPv4, 60 over IPv6). */
+
+/* the speech bits of a 20 ms frame per mode (TS 26.101, TS 26.201) */
+static const int AMR_BITS[] = { 95, 103, 118, 134, 148, 159, 204, 244 };
+static const int AMRWB_BITS[] = { 132, 177, 253, 285, 317, 365, 397, 461, 477 };
+
+/* the highest mode of mode-set, else the top one; plus the payload header:
+ * octet-aligned CMR and ToC bytes, bandwidth-efficient 4 + 6 bits (RFC 4867) */
+static int amr_bytes(const int *tbl, int n, const char *fmtp)
+{
+	const char *ms = fmtp ? strcasestr(fmtp, "mode-set") : NULL;
+	const char *oa = fmtp ? strcasestr(fmtp, "octet-align") : NULL;
+	int top = -1, bits;
+
+	if (ms && (ms = strchr(ms, '='))) {
+		for (ms++; *ms && *ms != ';'; ms++)
+			if (*ms >= '0' && *ms <= '9') {
+				int m = (int)strtol(ms, (char **)&ms, 10);
+
+				if (m >= 0 && m < n && m > top)
+					top = m;
+				ms--;
+			}
+	}
+	bits = tbl[top >= 0 ? top : n - 1];
+	if (oa && (oa = strchr(oa, '=')) && atoi(oa + 1) == 1)
+		return 2 + (bits + 7) / 8;
+	return (10 + bits + 7) / 8;
+}
+
+/* the RTP payload of one 20 ms packet, in bytes, for any codec: the
+ * variable-rate ones (AMR, AMR-WB, EVS) at the top rate their fmtp allows;
+ * the others as Asterisk's codec gives the length of 20 ms (the payload
+ * mapping of the stream's RTP instance); what carries no speech 0; a codec
+ * Asterisk cannot size counts as 64 kbit/s */
+static int payload_bytes(const char *name, const char *fmtp, struct ast_rtp_codecs *codecs, int pt)
+{
+	if (!strcasecmp(name, "AMR"))
+		return amr_bytes(AMR_BITS, ARRAY_LEN(AMR_BITS), fmtp);
+	if (!strcasecmp(name, "AMR-WB"))
+		return amr_bytes(AMRWB_BITS, ARRAY_LEN(AMRWB_BITS), fmtp);
+	if (!strcasecmp(name, "EVS")) {
+		/* the top of br, br-send, br-recv; none: up to 128 kbit/s. Plus a
+		 * CMR and a ToC byte (header-full format) */
+		double br = 0;
+		const char *p = fmtp;
+
+		while (p && (p = strcasestr(p, "br"))) {
+			const char *e = strchr(p, '=');
+			double v;
+
+			if (!e)
+				break;
+			v = strtod(e + 1, (char **)&e);
+			if (*e == '-')
+				v = strtod(e + 1, NULL);
+			if (v > br)
+				br = v;
+			p = e + 1;
+		}
+		return 2 + (int)(((br > 0 ? br : 128) * 20 + 7) / 8);
+	}
+	if (!strcasecmp(name, "telephone-event") || !strcasecmp(name, "CN"))
+		return 0;
+	if (codecs) {
+		struct ast_rtp_payload_type *t = ast_rtp_codecs_get_payload(codecs, pt);
+		int len = 0;
+
+		if (t) {
+			if (t->asterisk_format && t->format) {
+				unsigned int rate = ast_format_get_sample_rate(t->format);
+
+				if (rate)
+					len = (int)ast_format_determine_length(t->format, rate / 50);
+			}
+			ao2_ref(t, -1);
+		}
+		if (len > 0)
+			return len;
+	}
+	return 160;
+}
+
+static const char *static_pt_name(int pt)
+{
+	switch (pt) {
+	case 0: return "PCMU";
+	case 3: return "GSM";
+	case 8: return "PCMA";
+	case 9: return "G722";
+	case 13: return "CN";
+	case 18: return "G729";
+	}
+	return "";
+}
+
+/* b=AS in kbit/s for an audio section, -1 when it carries no speech */
+static int audio_as(pjmedia_sdp_media *m, int ipv6, struct ast_rtp_codecs *codecs)
+{
+	int hdr = ipv6 ? 60 : 40, top = -1;
+	unsigned f;
+
+	for (f = 0; f < m->desc.fmt_count; f++) {
+		char name[32] = "", fmtp[256] = "", pt[8];
+		const pjmedia_sdp_attr *a;
+		pjmedia_sdp_rtpmap rm;
+		pjmedia_sdp_fmtp fp;
+		int b;
+
+		pjstr_copy(pt, sizeof(pt), &m->desc.fmt[f]);
+		a = pjmedia_sdp_media_find_attr2(m, "rtpmap", &m->desc.fmt[f]);
+		if (a && pjmedia_sdp_attr_get_rtpmap(a, &rm) == PJ_SUCCESS)
+			pjstr_copy(name, sizeof(name), &rm.enc_name);
+		else
+			ast_copy_string(name, static_pt_name(atoi(pt)), sizeof(name));
+		a = pjmedia_sdp_media_find_attr2(m, "fmtp", &m->desc.fmt[f]);
+		if (a && pjmedia_sdp_attr_get_fmtp(a, &fp) == PJ_SUCCESS)
+			pjstr_copy(fmtp, sizeof(fmtp), &fp.fmt_param);
+		b = payload_bytes(name, fmtp, codecs, atoi(pt));
+		if (b > 0) {
+			/* bytes * 8 bits * 50 packets a second, kbit/s rounded up */
+			int k = ((b + hdr) * 400 + 999) / 1000;
+
+			if (k > top)
+				top = k;
+		}
+	}
+	return top;
+}
+
+static void add_attr(pj_pool_t *pool, pjmedia_sdp_media *m, const char *name, const char *value)
+{
+	pj_str_t v = pj_str((char *)value);
+
+	if (!pjmedia_sdp_media_find_attr2(m, name, NULL) && m->attr_count < PJMEDIA_MAX_SDP_ATTR)
+		m->attr[m->attr_count++] = pjmedia_sdp_attr_create(pool, name, &v);
+}
+
+/* audio: b=AS, ptime 20 and maxptime 240 where Asterisk left them out */
+static void sdp_audio(pj_pool_t *pool, pjmedia_sdp_media *m, int ipv6, struct ast_rtp_codecs *codecs)
+{
+	int as;
+	unsigned k;
+
+	if (pj_stricmp2(&m->desc.media, "audio") || !m->desc.port)
+		return;
+	add_attr(pool, m, "ptime", "20");
+	add_attr(pool, m, "maxptime", "240");
+	for (k = 0; k < m->bandw_count; k++)
+		if (!pj_stricmp2(&m->bandw[k]->modifier, "AS"))
+			return;
+	as = audio_as(m, ipv6, codecs);
+	if (as > 0 && m->bandw_count < PJMEDIA_MAX_SDP_BANDW) {
+		pjmedia_sdp_bandw *bw = PJ_POOL_ZALLOC_T(pool, pjmedia_sdp_bandw);
+
+		bw->modifier = pj_str("AS");
+		bw->value = as;
+		m->bandw[m->bandw_count++] = bw;
+	}
+}
+
+/* the RTP payload mapping of the stream behind SDP section i */
+static struct ast_rtp_codecs *stream_codecs(struct ast_sip_session_media_state *st, unsigned i)
+{
+	struct ast_sip_session_media *sm;
+
+	if (!st || i >= AST_VECTOR_SIZE(&st->sessions))
+		return NULL;
+	sm = AST_VECTOR_GET(&st->sessions, i);
+	return sm && sm->rtp ? ast_rtp_instance_get_codecs(sm->rtp) : NULL;
+}
+
+static void sdp_rewrite(struct ims_line *l, pjsip_tx_data *tdata, struct ast_sip_session_media_state *st)
 {
 	pjsip_msg_body *b = tdata->msg->body;
 	pjmedia_sdp_session *sdp;
@@ -2092,11 +2741,13 @@ static void sdp_rewrite(struct ims_line *l, pjsip_tx_data *tdata)
 		sdp->conn->addr = addr;
 		sdp->conn->addr_type = type;
 	}
-	for (i = 0; i < sdp->media_count; i++)
+	for (i = 0; i < sdp->media_count; i++) {
 		if (sdp->media[i]->conn) {
 			sdp->media[i]->conn->addr = addr;
 			sdp->media[i]->conn->addr_type = type;
 		}
+		sdp_audio(tdata->pool, sdp->media[i], l->af == AF_INET6, stream_codecs(st, i));
+	}
 }
 
 static void session_outgoing(struct ast_sip_session *session, pjsip_tx_data *tdata)
@@ -2107,14 +2758,22 @@ static void session_outgoing(struct ast_sip_session *session, pjsip_tx_data *tda
 	l = line_by_endpoint(ast_sorcery_object_get_id(session->endpoint));
 	/* the initial INVITE: From is the IMPU. res_pjsip_session has set the
 	 * dialog's From from the caller ID by now (set_from_header), after our
-	 * session_begin; the S-CSCF accepts only a registered identity */
+	 * session_begin; the S-CSCF accepts only a registered identity. CLIR (the
+	 * caller's presentation restricted): From anonymous and Privacy: id, the
+	 * IMPU stays in P-Preferred-Identity (TS 24.229 5.1.2A.1.5, TS 24.607;
+	 * wwand-ims ue/call.uc) */
 	if (l && *l->impu && tdata->msg->type == PJSIP_REQUEST_MSG
 	    && tdata->msg->line.req.method.id == PJSIP_INVITE_METHOD && session->inv_session
 	    && session->inv_session->dlg && session->inv_session->dlg->role == PJSIP_ROLE_UAC
 	    && session->inv_session->state <= PJSIP_INV_STATE_CALLING) {
 		pjsip_dialog *dlg = session->inv_session->dlg;
 		pjsip_fromto_hdr *from = pjsip_msg_find_hdr(tdata->msg, PJSIP_H_FROM, NULL);
-		pjsip_uri *u = parse_nameaddr(dlg->pool, l->impu);
+		int anon = caller_restricted(session);
+		pjsip_uri *u = parse_nameaddr(dlg->pool, anon
+			? "\"Anonymous\" <sip:anonymous@anonymous.invalid>" : l->impu);
+
+		if (anon)
+			add_hdr(tdata, "Privacy", "id");
 
 		if (u) {
 			dlg->local.info->uri = u;
@@ -2122,10 +2781,13 @@ static void session_outgoing(struct ast_sip_session *session, pjsip_tx_data *tda
 				from->uri = pjsip_uri_clone(tdata->pool, u);
 		}
 	}
+	if (l && tdata->msg->type == PJSIP_RESPONSE_MSG)
+		pre_response(session, tdata);
 	if (l && l->cur >= 0 && tdata->msg->body) {
 		swap_rtp(l, session->pending_media_state);
 		swap_rtp(l, session->active_media_state);
-		sdp_rewrite(l, tdata);
+		sdp_rewrite(l, tdata, session->pending_media_state && AST_VECTOR_SIZE(&session->pending_media_state->sessions)
+			? session->pending_media_state : session->active_media_state);
 	}
 	ast_rwlock_unlock(&lines_lock);
 }
@@ -2136,6 +2798,7 @@ static struct ast_sip_session_supplement ims_supplement = {
 	.session_destroy = session_destroy,
 	.outgoing_request = session_outgoing,
 	.outgoing_response = session_outgoing,
+	.incoming_request = session_incoming,
 	.session_create = session_create_check,
 };
 
@@ -2172,8 +2835,56 @@ static char *cli_show(struct ast_cli_entry *e, int cmd, struct ast_cli_args *a)
 	return CLI_SUCCESS;
 }
 
+static char *complete_line(const char *word, int pos, int want)
+{
+	int i, wl = strlen(word);
+
+	if (pos != want)
+		return NULL;
+	ast_rwlock_rdlock(&lines_lock);
+	for (i = 0; i < nlines; i++)
+		if (!strncasecmp(word, lines[i]->name, wl))
+			ast_cli_completion_add(ast_strdup(lines[i]->name));
+	ast_rwlock_unlock(&lines_lock);
+	return NULL;
+}
+
+static char *cli_config(struct ast_cli_entry *e, int cmd, struct ast_cli_args *a)
+{
+	int i, o;
+
+	switch (cmd) {
+	case CLI_INIT:
+		e->command = "ims show config";
+		e->usage = "Usage: ims show config [<line>]\n"
+			"       Each carrier option of the lines with the layer it comes from:\n"
+			"       default, the line's section, or a SIM section (type = sim).\n";
+		return NULL;
+	case CLI_GENERATE:
+		return complete_line(a->word, a->pos, 3);
+	}
+	if (a->argc > 4)
+		return CLI_SHOWUSAGE;
+	ast_rwlock_rdlock(&lines_lock);
+	for (i = 0; i < nlines; i++) {
+		struct ims_line *l = lines[i];
+
+		if (a->argc == 4 && strcasecmp(a->argv[3], l->name))
+			continue;
+		ast_mutex_lock(&l->lock);
+		ast_cli(a->fd, "%s (endpoint %s, ports uc %d/%d us %d)%s\n", l->name, l->endpoint,
+			l->port_uc[0], l->port_uc[1], l->port_us, *l->imsi ? "" : ", no card yet: SIM sections not applied");
+		for (o = 0; o < O_COUNT; o++)
+			ast_cli(a->fd, "  %-14s %-32s %s\n", OPTS[o].name, l->opt[o], l->origin[o]);
+		ast_mutex_unlock(&l->lock);
+	}
+	ast_rwlock_unlock(&lines_lock);
+	return CLI_SUCCESS;
+}
+
 static struct ast_cli_entry cli[] = {
 	AST_CLI_DEFINE(cli_show, "Show the IMS lines"),
+	AST_CLI_DEFINE(cli_config, "Show the IMS lines' carrier options and their layers"),
 };
 
 static int ami_show(struct mansession *s, const struct message *m)
@@ -2225,6 +2936,49 @@ static int load_config(void)
 					ast_copy_string(ctl_path, v->value, sizeof(ctl_path));
 			continue;
 		}
+		if (!strcasecmp(S_OR(ast_variable_retrieve(cfg, cat, "type"), ""), "sim")) {
+			struct sim_ov *so;
+
+			if (nsims >= MAX_SIMS) {
+				ast_log(LOG_WARNING, "%s: more than %d SIM sections, [%s] ignored\n", CONFIG_FILE, MAX_SIMS, cat);
+				continue;
+			}
+			so = &sims[nsims];
+			memset(so, 0, sizeof(*so));
+			ast_copy_string(so->name, cat, sizeof(so->name));
+			for (v = ast_variable_browse(cfg, cat); v; v = v->next) {
+				int o, known = 0;
+
+				if (!strcasecmp(v->name, "type"))
+					continue;
+				if (!strcasecmp(v->name, "imsi")) {
+					ast_copy_string(so->imsi, v->value, sizeof(so->imsi));
+					continue;
+				}
+				if (!strcasecmp(v->name, "iccid")) {
+					ast_copy_string(so->iccid, v->value, sizeof(so->iccid));
+					continue;
+				}
+				for (o = 0; o < O_COUNT; o++)
+					known |= !strcasecmp(v->name, OPTS[o].name);
+				if (!known) {
+					ast_log(LOG_WARNING, "%s [%s]: %s cannot be set per SIM\n", CONFIG_FILE, cat, v->name);
+					continue;
+				}
+				ast_variable_list_append(&so->vars, ast_variable_new(v->name, v->value, CONFIG_FILE));
+			}
+			if ((*so->imsi && strspn(so->imsi, "0123456789") != strlen(so->imsi))
+			    || (*so->iccid && strspn(so->iccid, "0123456789") != strlen(so->iccid))
+			    || (!*so->imsi && !*so->iccid)) {
+				ast_log(LOG_ERROR, "%s [%s]: a SIM section needs imsi or iccid (digits, a prefix)\n",
+					CONFIG_FILE, cat);
+				ast_variables_destroy(so->vars);
+				so->vars = NULL;
+				continue;
+			}
+			nsims++;
+			continue;
+		}
 		if (nlines >= MAX_LINES) {
 			ast_log(LOG_WARNING, "%s: more than %d lines, [%s] ignored\n", CONFIG_FILE, MAX_LINES, cat);
 			continue;
@@ -2234,31 +2988,26 @@ static int load_config(void)
 			break;
 		ast_copy_string(l->name, cat, sizeof(l->name));
 		snprintf(l->endpoint, sizeof(l->endpoint), "ims-%s", cat);
-		ast_copy_string(l->pani, "IEEE-802.11", sizeof(l->pani));
-		ast_copy_string(l->user_agent, "asterisk-ims", sizeof(l->user_agent));
 		l->port_uc[0] = 5062 + 10 * idx;
 		l->port_us = 5064 + 10 * idx;
 		l->port_uc[1] = 5066 + 10 * idx;
-		l->req_expires = REG_EXPIRES;
 		for (v = ast_variable_browse(cfg, cat); v; v = v->next) {
-			if (!strcasecmp(v->name, "endpoint"))
+			int o, layered = 0;
+
+			for (o = 0; o < O_COUNT; o++)
+				layered |= !strcasecmp(v->name, OPTS[o].name);
+			if (layered)
+				ast_variable_list_append(&l->vars, ast_variable_new(v->name, v->value, CONFIG_FILE));
+			else if (!strcasecmp(v->name, "endpoint"))
 				ast_copy_string(l->endpoint, v->value, sizeof(l->endpoint));
 			else if (!strcasecmp(v->name, "exten"))
 				ast_copy_string(l->exten, v->value, sizeof(l->exten));
-			else if (!strcasecmp(v->name, "country_code"))
-				ast_copy_string(l->cc, v->value, sizeof(l->cc));
-			else if (!strcasecmp(v->name, "pani"))
-				ast_copy_string(l->pani, v->value, sizeof(l->pani));
-			else if (!strcasecmp(v->name, "user_agent"))
-				ast_copy_string(l->user_agent, v->value, sizeof(l->user_agent));
 			else if (!strcasecmp(v->name, "port_us"))
 				l->port_us = atoi(v->value);
 			else if (!strcasecmp(v->name, "port_uc"))
 				l->port_uc[0] = atoi(v->value);
 			else if (!strcasecmp(v->name, "port_uc2"))
 				l->port_uc[1] = atoi(v->value);
-			else if (!strcasecmp(v->name, "expires"))
-				l->req_expires = atoi(v->value) >= 60 ? atoi(v->value) : 60;
 			else
 				ast_log(LOG_WARNING, "%s [%s]: unknown option %s\n", CONFIG_FILE, cat, v->name);
 		}
@@ -2266,6 +3015,7 @@ static int load_config(void)
 		    || l->port_uc[0] == l->port_us || l->port_uc[1] == l->port_us
 		    || l->port_uc[0] == l->port_uc[1]) {
 			ast_log(LOG_ERROR, "%s [%s]: the three ports must differ\n", CONFIG_FILE, cat);
+			ast_variables_destroy(l->vars);
 			ast_free(l);
 			continue;
 		}
@@ -2278,6 +3028,10 @@ static int load_config(void)
 		idx++;
 	}
 	ast_config_destroy(cfg);
+	/* the layers without a card yet: line and defaults; the SIM sections
+	 * come with the identity (load_identity) */
+	for (idx = 0; idx < nlines; idx++)
+		resolve_opts(lines[idx], "", "");
 	return 0;
 }
 
@@ -2308,9 +3062,14 @@ static void free_lines(void)
 		struct ims_line *l = lines[--nlines];
 
 		lines[nlines] = NULL;
+		ast_variables_destroy(l->vars);
 		ast_mutex_destroy(&l->lock);
 		ast_cond_destroy(&l->cond);
 		ast_free(l);
+	}
+	while (nsims > 0) {
+		ast_variables_destroy(sims[--nsims].vars);
+		sims[nsims].vars = NULL;
 	}
 	ast_rwlock_unlock(&lines_lock);
 }

@@ -45,7 +45,7 @@ override_dh_auto_test:
 	dh_auto_test -- ARGS+="-E nstest_"
 
 override_dh_installsystemd:
-	dh_installsystemd --no-enable --no-start
+	dh_installsystemd --no-enable --no-start --no-stop-on-upgrade
 
 # libsimaka is Debian's (libcharon-extra-plugins, /usr/lib/ipsec): the
 # dependency comes from sw:Depends

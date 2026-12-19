@@ -78,6 +78,7 @@ struct tunnels {
 	time_t vici_retry;
 	int rt_host;                /* NETLINK_ROUTE in ims-netd's netns */
 	int xf_host;                /* NETLINK_XFRM in ims-netd's netns, -1 before */
+	const struct conf *conf;    /* the SIM sections (conf_tunnel_effective) */
 };
 
 void tunnels_init(struct tunnels *ts, const struct conf *c);
@@ -118,7 +119,8 @@ int tunnel_ue_addr(const struct tunnels *ts, int i, int family, union ims_addr *
 int tunnel_socket(struct tunnels *ts, int i, int family, int type, uint16_t port);
 
 /* the line's ePDG: its epdg setting, else the 3GPP FQDN (TS 23.003 19.4.2.9) */
-void tunnel_epdg_name(const struct line_conf *lc, const struct card_identity *id, char *out, size_t len);
+void tunnel_epdg_name(const struct conf *c, const struct line_conf *lc, const struct card_identity *id,
+                      char *out, size_t len);
 /* does it resolve to something other than loopback? 0, or -1 with err */
 int tunnel_epdg_check(const char *epdg, char *err, size_t len);
 

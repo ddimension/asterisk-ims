@@ -1,0 +1,13 @@
+#!/bin/sh
+# Not started on a fresh install (the admin configures the lines first,
+# docs/admin.md); an upgrade restarts a running ims-netd with the new
+# binary (debian/rules: --no-stop-on-upgrade, so it is stopped only here).
+set -e
+
+#DEBHELPER#
+
+if [ "$1" = configure ] && [ -n "$2" ] && [ -d /run/systemd/system ]; then
+	deb-systemd-invoke try-restart ims-netd.service >/dev/null || true
+fi
+
+exit 0

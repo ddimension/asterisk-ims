@@ -26,7 +26,7 @@
 
 static int usage(const char *me)
 {
-	fprintf(stderr, "usage: %s [-s socket] aka <identity> <RAND> <AUTN> | identity <line> | status\n", me);
+	fprintf(stderr, "usage: %s [-s socket] aka <identity> <RAND> <AUTN> | identity <line> | config <line> | status\n", me);
 	return 2;
 }
 
@@ -53,6 +53,8 @@ int main(int argc, char **argv)
 		n = snprintf(req, sizeof(req), "aka %s %s %s", argv[2], argv[3], argv[4]);
 	} else if (!strcmp(argv[1], "identity") && argc == 3 && !strpbrk(argv[2], " \r\n")) {
 		n = snprintf(req, sizeof(req), "identity %s", argv[2]);
+	} else if (!strcmp(argv[1], "config") && argc == 3 && !strpbrk(argv[2], " \r\n")) {
+		n = snprintf(req, sizeof(req), "config %s", argv[2]);
 	} else if (!strcmp(argv[1], "status") && argc == 2) {
 		n = snprintf(req, sizeof(req), "status");
 	} else {

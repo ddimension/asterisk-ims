@@ -98,6 +98,7 @@ static int line_open(struct line *l)
 		.username = l->conf->username,
 		.tls_sha256 = l->conf->tls_sha256,
 		.session_timeout = l->conf->session_timeout,
+		.rsim_card = l->conf->rsim_card,
 	};
 
 	if (l->card)
@@ -271,6 +272,35 @@ static int do_identity(char *args, char *out, size_t len)
 	return snprintf(out, len, "OK imsi=%s iccid=%s mnc_digits=%d imei=%s generation=%llu\n",
 		l->id.imsi, l->id.iccid, l->id.mnc_digits, l->id.imei,
 		(unsigned long long)l->id.generation);
+}
+
+/* config <line>: the tunnel keys in effect for the line's card, each with
+ * its layer (conf_tunnel_effective); before the card is known, without the
+ * SIM sections */
+static int do_config(char *args, char *out, size_t len)
+{
+	struct line *l = line_by_name(args);
+	struct tunnel_eff e;
+	char epdg[256];
+	int n;
+
+	if (!l)
+		return snprintf(out, len, "ERR no_such_line\n");
+	conf_tunnel_effective(&conf, l->conf, l->id.imsi, l->id.iccid, &e);
+	if (e.epdg[0] || !l->id.imsi[0])
+		snprintf(epdg, sizeof(epdg), "%s", e.epdg[0] ? e.epdg : "(from the IMSI)");
+	else
+		tunnel_epdg_name(&conf, l->conf, &l->id, epdg, sizeof(epdg));
+	n = snprintf(out, len, "OK %s%s\n", l->conf->name,
+		l->id.imsi[0] ? "" : " (no card yet: SIM sections not applied)");
+	n += snprintf(out + n, len > (size_t)n ? len - (size_t)n : 0, "epdg\t%s\t%s\n", epdg, e.origin[TK_EPDG]);
+	n += snprintf(out + n, len > (size_t)n ? len - (size_t)n : 0, "apn\t%s\t%s\n", e.apn, e.origin[TK_APN]);
+	n += snprintf(out + n, len > (size_t)n ? len - (size_t)n : 0, "ike_proposals\t%s\t%s\n",
+		e.ike_proposals, e.origin[TK_IKE]);
+	n += snprintf(out + n, len > (size_t)n ? len - (size_t)n : 0, "esp_proposals\t%s\t%s\n",
+		e.esp_proposals[0] ? e.esp_proposals : "(strongSwan's)", e.origin[TK_ESP]);
+	n += snprintf(out + n, len > (size_t)n ? len - (size_t)n : 0, "dpd\t%d\t%s\n", e.dpd_s, e.origin[TK_DPD]);
+	return n;
 }
 
 static void ims_keys_wipe(struct line *l)
@@ -582,6 +612,8 @@ static void serve(int cfd)
 		n = do_identity(in + 9, out, sizeof(out));
 	else if (!strcmp(in, "status"))
 		n = do_status(out, sizeof(out));
+	else if (!strncmp(in, "config ", 7))
+		n = do_config(in + 7, out, sizeof(out));
 	else if (!strncmp(in, "imsaka ", 7))
 		n = do_imsaka(in + 7, out, sizeof(out));
 	else if (!strncmp(in, "sa-reserve ", 11))
@@ -774,7 +806,7 @@ static int check_setup(const char *conf_path)
 		if (!conf.tunnel)
 			continue;
 		snprintf(what, sizeof(what), "[%s] ePDG", l->conf->name);
-		tunnel_epdg_name(l->conf, &l->id, epdg, sizeof(epdg));
+		tunnel_epdg_name(&conf, l->conf, &l->id, epdg, sizeof(epdg));
 		if (tunnel_epdg_check(epdg, err, sizeof(err)))
 			row(0, what, "%s", err);
 		else

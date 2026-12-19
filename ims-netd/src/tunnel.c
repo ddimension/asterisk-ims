@@ -42,6 +42,7 @@ void tunnels_init(struct tunnels *ts, const struct conf *c)
 {
 	memset(ts, 0, sizeof(*ts));
 	ts->n = c->n_lines;
+	ts->conf = c;
 	ts->vici_path = c->vici;
 	ts->pcscf_dir = c->pcscf_dir;
 	ts->netns_dir = c->netns_dir;
@@ -300,12 +301,15 @@ static void mnc3(const struct card_identity *id, char mcc[4], char mnc[4])
 	mnc[3] = 0;
 }
 
-void tunnel_epdg_name(const struct line_conf *lc, const struct card_identity *id, char *out, size_t len)
+void tunnel_epdg_name(const struct conf *c, const struct line_conf *lc, const struct card_identity *id,
+                      char *out, size_t len)
 {
 	char mcc[4], mnc[4];
+	struct tunnel_eff e;
 
-	if (lc->epdg[0]) {
-		snprintf(out, len, "%s", lc->epdg);
+	conf_tunnel_effective(c, lc, id->imsi, id->iccid, &e);
+	if (e.epdg[0]) {
+		snprintf(out, len, "%s", e.epdg);
 		return;
 	}
 	mnc3(id, mcc, mnc);
@@ -319,11 +323,13 @@ static int load_conn(struct tunnels *ts, struct tunnel *t)
 	char mcc[4], mnc[4], nai[96];
 	const char *errmsg;
 	struct vici_msg m;
+	struct tunnel_eff e;
 	int rc;
 
+	conf_tunnel_effective(ts->conf, lc, id->imsi, id->iccid, &e);
 	mnc3(id, mcc, mnc);
 	snprintf(nai, sizeof(nai), "0%s@nai.epc.mnc%s.mcc%s.3gppnetwork.org", id->imsi, mnc, mcc);
-	tunnel_epdg_name(lc, id, t->epdg, sizeof(t->epdg));
+	tunnel_epdg_name(ts->conf, lc, id, t->epdg, sizeof(t->epdg));
 
 	vm_init(&m);
 	vm_section(&m, t->conn);
@@ -334,11 +340,11 @@ static int load_conn(struct tunnels *ts, struct tunnel *t)
 	vm_kvf(&m, "if_id_out", "%u", t->if_id);
 	vm_kv(&m, "encap", "yes");
 	vm_kv(&m, "mobike", "no");
-	vm_kvf(&m, "dpd_delay", "%ds", lc->dpd_s >= 0 ? lc->dpd_s : 20);
+	vm_kvf(&m, "dpd_delay", "%ds", e.dpd_s);
 	vm_kv(&m, "rekey_time", "0s");
 	vm_kv(&m, "unique", "replace");
 	vm_kv(&m, "send_certreq", "no");
-	list_add(&m, "proposals", lc->ike_proposals[0] ? lc->ike_proposals : "aes256-sha512-modp4096, default");
+	list_add(&m, "proposals", e.ike_proposals);
 	vm_section(&m, "local");
 	vm_kv(&m, "auth", "eap-aka");
 	vm_kv(&m, "id", nai);
@@ -346,7 +352,7 @@ static int load_conn(struct tunnels *ts, struct tunnel *t)
 	vm_end(&m);
 	vm_section(&m, "remote");
 	vm_kv(&m, "auth", "eap-aka");
-	vm_kv(&m, "id", lc->apn[0] ? lc->apn : "ims");
+	vm_kv(&m, "id", e.apn);
 	vm_end(&m);
 	vm_section(&m, "children");
 	vm_section(&m, "ims");
@@ -356,8 +362,8 @@ static int load_conn(struct tunnels *ts, struct tunnel *t)
 	vm_kv(&m, "rekey_time", "0s");
 	vm_kv(&m, "dpd_action", "clear");
 	vm_kv(&m, "close_action", "none");
-	if (lc->esp_proposals[0])
-		list_add(&m, "esp_proposals", lc->esp_proposals);
+	if (e.esp_proposals[0])
+		list_add(&m, "esp_proposals", e.esp_proposals);
 	vm_end(&m);
 	vm_end(&m);
 	vm_end(&m);

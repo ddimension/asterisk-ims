@@ -52,6 +52,8 @@ struct card *card_open(const struct card_conf *conf, int *err)
 		return NULL;
 	if (!strncmp(conf->uri, "wwand:", 6))
 		return card_wwand_open(conf, conf->uri + 6, err);
+	if (!strncmp(conf->uri, "rsim:", 5))
+		return card_rsim_open(conf, conf->uri + 5, err);
 	return NULL;
 }
 

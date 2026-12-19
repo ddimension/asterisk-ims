@@ -45,10 +45,12 @@ Depends: ${shlibs:Depends},
          charon-systemd,
          libstrongswan-extra-plugins,
          strongswan-ims-plugins (= ${binary:Version})
+Suggests: rsim-card
 Description: IMS over VoWiFi for Asterisk: the network helper
  ims-netd makes a SIM's number usable as a line by Asterisk over VoWiFi.
  It owns everything that needs privileges: the SIM's authentication (AKA,
- through a wwand router's wwand.simauth over HTTPS), the IPsec tunnel to
+ through a wwand router's wwand.simauth over HTTPS, or a card reader of
+ the host through rsim-card), the IPsec tunnel to
  the operator's ePDG (charon over vici), a network namespace per line with
  an XFRM interface, the IMS sec-agree SAs (3GPP TS 33.203) and the sockets
  inside the line's namespace, passed to Asterisk over a Unix socket.

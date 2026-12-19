@@ -1,3 +1,24 @@
+asterisk-ims (0.3.0+sw6.0.1.6.deb13u9-0~av1) trixie; urgency=medium
+
+  * charon: the resolve plugin is off. An ePDG's DNS servers (Telekom DE
+    sends them) went into the host's /etc/resolv.conf and broke its DNS.
+  * ims-netd: an upgrade restarts a running ims-netd; it was stopped and
+    left down.
+  * ims-netd: `card = rsim:<spec>`, a card reader of the host through
+    rsim-card (PC/SC, Phoenix, ...); the USIM is read by ims-netd.
+  * Carrier options in layers: default, the line, and `type = sim`
+    sections matched by IMSI/ICCID prefix, in ims-netd.conf (ePDG, APN,
+    proposals, DPD) and res_pjsip_ims.conf (PANI, user agent, expires,
+    country code, sec-agree algorithms, T1/T2, reg event, preconditions);
+    `ims show config` and `ims-netctl config` show each value's origin.
+  * res_pjsip_ims: CLIR (anonymous From, Privacy: id); the reg event's
+    "shortened" brings the refresh forward; the next P-CSCF after a
+    REGISTER timeout or 5xx; Retry-After of 500/503; preconditions for
+    incoming calls (RFC 3312); b=AS, ptime and maxptime in the SDP.
+  * pjsip_ims.conf.sample: templates, one pair per line; docs: more lines.
+
+ -- André Valentin <avalentin@marcant.net>  Sat, 19 Dec 2026 23:00:00 +0100
+
 asterisk-ims (0.2.1+sw6.0.1.6.deb13u9-0~av1) trixie; urgency=medium
 
   * ims-netd: no router advertisements, SLAAC or privacy addresses on a
