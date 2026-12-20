@@ -326,3 +326,13 @@ Chateau's SIM:
 - Asterisk logs `acl.c: Cannot connect to <media peer>: Network is
   unreachable` once per call: `ast_ouraddrfor()` in the host's netns.
   Harmless; the local address is set right after.
+- Paging OPTIONS (found 2026-12-19, fixed in 0.3.2): before an MT call
+  Vodafone DE sends OPTIONS over UDP from port_pc to port_us, with a Via
+  that names port_ps and has no `rport`. RFC 3261 18.2.2 answers to the
+  Via port, port_us→port_ps has no SA, the 200 left in plain text and the
+  P-CSCF retransmitted the OPTIONS up to ten times (the INVITE came over
+  TCP anyway). TS 33.203 7.1 wants the response on the SA the request
+  came in on, to its source: `res_pjsip_ims` sets `rport` on every UDP
+  request of a line before pjsip's transaction layer, so stateless
+  responses and transactions answer to port_pc. Live after the fix: one
+  OPTIONS, one 200, no retransmission.

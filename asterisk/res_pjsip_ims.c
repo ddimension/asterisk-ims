@@ -1868,6 +1868,9 @@ static int precondition_take(pjsip_rx_data *rdata)
 	return taken;
 }
 
+/* a Via parameter of our own, never on the wire: rport set by us */
+#define RPORT_MARK "x-ims-rport"
+
 /* requests of the network: OPTIONS and our reg event's NOTIFY are answered
  * here; the Request-URI of a new INVITE gets the line's number as user */
 static pj_bool_t ims_on_rx_request(pjsip_rx_data *rdata)
@@ -1875,12 +1878,39 @@ static pj_bool_t ims_on_rx_request(pjsip_rx_data *rdata)
 	struct ims_line *l;
 	int which, respond = 0, notify = 0;
 	pjsip_method *m = &rdata->msg_info.msg->line.req.method;
+	pj_str_t mn = pj_str((char *)RPORT_MARK);
+	pjsip_param *mk;
+
+	/* the mark is ours alone: one that came from outside goes, on any
+	 * transport, or its response would lose the rport echo asked for */
+	if (rdata->msg_info.via)
+		while ((mk = pjsip_param_find(&rdata->msg_info.via->other_param, &mn)))
+			pj_list_erase(mk);
 
 	ast_rwlock_rdlock(&lines_lock);
 	l = line_by_transport(rdata->tp_info.transport, &which);
 	if (!l) {
 		ast_rwlock_unlock(&lines_lock);
 		return PJ_FALSE;
+	}
+	/* TS 33.203 7.1: the response goes back over the SA it came in on,
+	 * port_us -> port_pc, the request's source. The P-CSCF's Via names
+	 * port_ps and has no rport (Vodafone), and RFC 3261 18.2.2 would send
+	 * to port_ps with no SA for it: the P-CSCF drops the plain text
+	 * response and keeps retransmitting (paging OPTIONS). An rport set as
+	 * the transport layer sets it makes pjsip answer to the source, for
+	 * stateless responses and transactions alike. RFC 3581 echoes rport
+	 * only when the client asked: the mark lets ims_on_tx_response take
+	 * it off the response's Via again. */
+	if (!PJSIP_TRANSPORT_IS_RELIABLE(rdata->tp_info.transport) && rdata->msg_info.via
+		&& rdata->msg_info.via->rport_param < 0) {
+		pjsip_param *mk = PJ_POOL_ZALLOC_T(rdata->tp_info.pool, pjsip_param);
+
+		if (mk) {
+			mk->name = pj_str((char *)RPORT_MARK);
+			pj_list_push_back(&rdata->msg_info.via->other_param, mk);
+			rdata->msg_info.via->rport_param = rdata->pkt_info.src_port;
+		}
 	}
 	if (m->id == PJSIP_OPTIONS_METHOD) {
 		respond = 1;
@@ -2080,12 +2110,28 @@ static pj_status_t ims_on_tx_response_copy(pjsip_tx_data *tdata)
 	return PJ_SUCCESS;
 }
 
+/* the rport ims_on_rx_request added comes off the response's Via before
+ * it is printed (this module runs before the transport layer's printing) */
+static pj_status_t ims_on_tx_response(pjsip_tx_data *tdata)
+{
+	pjsip_via_hdr *via = pjsip_msg_find_hdr(tdata->msg, PJSIP_H_VIA, NULL);
+	pj_str_t mn = pj_str((char *)RPORT_MARK);
+	pjsip_param *mk;
+
+	if (via && (mk = pjsip_param_find(&via->other_param, &mn))) {
+		pj_list_erase(mk);
+		via->rport_param = -1;
+	}
+	return PJ_SUCCESS;
+}
+
 static pjsip_module ims_module = {
 	.name = { "IMS line", 8 },
 	.priority = PJSIP_MOD_PRIORITY_TRANSPORT_LAYER + 1,      /* before the distributor */
 	.on_rx_request = ims_on_rx_request,
 	.on_rx_response = ims_on_rx_response,
 	.on_tx_request = ims_on_tx_request,
+	.on_tx_response = ims_on_tx_response,
 };
 
 static pjsip_module ims_copy_module = {

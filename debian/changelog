@@ -1,3 +1,13 @@
+asterisk-ims (0.3.2+sw6.0.1.6.deb13u9-0~av1) trixie; urgency=medium
+
+  * res_pjsip_ims: responses to the network's requests over UDP go to the
+    request's source, the P-CSCF's protected client port (TS 33.203 7.1).
+    Vodafone's Via names its server port without rport; the 200 OK to the
+    paging OPTIONS before an incoming call went there with no SA, the
+    P-CSCF dropped it and retransmitted the OPTIONS up to ten times.
+
+ -- André Valentin <avalentin@marcant.net>  Sun, 20 Dec 2026 05:30:00 +0100
+
 asterisk-ims (0.3.1+sw6.0.1.6.deb13u9-0~av1) trixie; urgency=medium
 
   * res_pjsip_ims: only a restricted caller ID goes out anonymous (CLIR); a
