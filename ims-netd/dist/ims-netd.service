@@ -8,6 +8,19 @@ Before=asterisk.service
 
 [Service]
 Type=simple
+# Its own user, with only the capabilities it needs: CAP_NET_ADMIN (XFRM,
+# routes, the netns' sysctls), CAP_SYS_ADMIN (making and entering the lines'
+# netns, their bind mounts), CAP_CHOWN (the control socket for [general]
+# group). The package makes the user (debian/ims-netd.postinst).
+User=ims-netd
+Group=ims-netd
+AmbientCapabilities=CAP_NET_ADMIN CAP_SYS_ADMIN CAP_CHOWN
+CapabilityBoundingSet=CAP_NET_ADMIN CAP_SYS_ADMIN CAP_CHOWN
+# as root ("+"): /run/netns writable for ims-netd (tmpfiles ACL), charon's
+# vici socket in its group (strongswan.service does that too, at each
+# start of charon: strongswan.service.d/ims-netd.conf)
+ExecStartPre=+/usr/bin/systemd-tmpfiles --create ims-netd.conf
+ExecStartPre=+-/usr/lib/ims-netd/vici-group
 ExecStart=/usr/sbin/ims-netd -c /etc/ims-netd/ims-netd.conf
 Restart=on-failure
 RestartSec=5
@@ -17,8 +30,6 @@ RuntimeDirectoryMode=0750
 # netns are bind mounts under /run/netns that `ip netns` on the host must see.
 NoNewPrivileges=yes
 LimitCORE=0
-# CAP_CHOWN: the control socket for [general] group
-CapabilityBoundingSet=CAP_NET_ADMIN CAP_SYS_ADMIN CAP_NET_RAW CAP_CHOWN
 # A password as a systemd credential instead of password_file:
 #   LoadCredential=line0-rpcd:/etc/ims-netd/credentials/line0-rpcd
 # and password_credential = line0-rpcd in the line's section.

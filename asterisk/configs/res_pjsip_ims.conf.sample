@@ -25,10 +25,32 @@
 ;reg_event = yes                ; subscribe to the reg event (TS 24.229 5.1.1.3)
 ;preconditions = yes            ; accept incoming calls that require
 ;                               ; preconditions (RFC 3312); no: 420
+;video = auto                   ; video calls (GSMA IR.94): auto = when the
+;                               ; endpoint allows a video codec (allow =
+;                               ; ...,h264); no = never. Default no for
+;                               ; Telekom DE (IMSI 26201): it refuses any
+;                               ; offer with video (488). Another network's
+;                               ; 488 is learned per IMSI (AstDB
+;                               ; ims/video_refused) when the same number
+;                               ; answers the next call without video
+;video_as = 1000                ; b=AS of a video stream, kbit/s
+;video_avpf = yes               ; our video offers in RTP/AVPF with NACK, PLI,
+;                               ; FIR feedback (IR.94 2.4.3); no: RTP/AVP
+;video_fmtp = profile-level-id=42C01F\;packetization-mode=1
+;                               ; H.264's fmtp where Asterisk sends none
+;                               ; (a ; in a value is written \;)
+;sms_send = yes                 ; SMS over IP: MessageSend(ims:<number>@<line>)
+;sms_receive = no               ; SMS to Asterisk (endpoint's message_context)
+;                               ; instead of the modem; also needed for the
+;                               ; SMS centre's report on sent ones
+;smsc = +49...                   ; the SMS centre; known for Telekom, Vodafone
+;                               ; and O2 DE by the IMSI
+;sms_psi = sip:...              ; Request-URI of sent SMS instead of tel:<smsc>
 
 ; Per SIM: a section with type = sim matches the card by a prefix of its
 ; IMSI or ICCID and sets any of pani, user_agent, expires, country_code,
-; sec_algs, sec_ealgs, t1, t2, reg_event, preconditions. Layers, lowest
+; sec_algs, sec_ealgs, t1, t2, reg_event, preconditions, video, video_as,
+; video_avpf, video_fmtp, sms_send, sms_receive, smsc, sms_psi. Layers, lowest
 ; first: the default (or what the IMSI gives), the line's section, then
 ; each matching SIM section in file order. `ims show config` shows each
 ; value and where it comes from.

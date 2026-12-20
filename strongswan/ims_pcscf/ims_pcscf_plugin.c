@@ -24,6 +24,8 @@
  *   charon.plugins.ims-pcscf.load = yes
  *   charon.plugins.ims-pcscf.connection_prefix = asterisk-ims   (default)
  *   charon.plugins.ims-pcscf.state_dir = /run/strongswan-ims/pcscf (default)
+ *   charon.plugins.ims-pcscf.group = ims-netd   (default; the group the
+ *       directory and files get, for ims-netd's own user; none: root's)
  *
  * Requested per address family the connection asked a virtual IP for, as
  * strongSwan's p-cscf does (an ePDG answers P-CSCFs of the inner families).
@@ -42,6 +44,7 @@
 #include <arpa/inet.h>
 #include <sys/stat.h>
 #include <dirent.h>
+#include <grp.h>
 
 #include <daemon.h>
 #include <attributes/attribute_handler.h>
@@ -55,6 +58,7 @@
 
 #define DEFAULT_PREFIX "asterisk-ims"
 #define DEFAULT_STATE_DIR "/run/strongswan-ims/pcscf"
+#define DEFAULT_GROUP "ims-netd"
 
 typedef struct {
 	char *name;              /* the IKE_SA's connection name */
@@ -135,6 +139,8 @@ publish(private_ims_pcscf_t *this, sa_entry_t *e, uint32_t id)
 		return;
 	}
 
+	/* the group comes from the directory (setgid, plugin_cb): charon has
+	 * dropped CAP_CHOWN by now */
 	fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0640);
 	f = fd < 0 ? NULL : fdopen(fd, "w");
 	if (!f)
@@ -441,11 +447,20 @@ plugin_cb(private_ims_pcscf_plugin_t *plugin, plugin_feature_t *feature, bool re
 
 	if (reg)
 	{
+		char *group = lib->settings->get_str(lib->settings,
+			"%s.plugins.ims-pcscf.group", DEFAULT_GROUP, lib->ns);
+		struct group *g = group && *group ? getgrnam(group) : NULL;
+
 		if (!state_mkdir(this->state_dir))
 		{
 			DBG1(DBG_CFG, "ims-pcscf: cannot create %s: %s", this->state_dir, strerror(errno));
 			return FALSE;
 		}
+		/* no such group (ims-netd not installed): root's, as before. The
+		 * directory setgid, so that its files get the group: at load
+		 * time charon still may chown, later not */
+		if (g && (chown(this->state_dir, (uid_t)-1, g->gr_gid) < 0 || chmod(this->state_dir, 02750) < 0))
+			DBG1(DBG_CFG, "ims-pcscf: group of %s: %s", this->state_dir, strerror(errno));
 		clear_state_dir(this);
 		charon->attributes->add_handler(charon->attributes, &this->handler);
 		charon->bus->add_listener(charon->bus, &plugin->l->listener);

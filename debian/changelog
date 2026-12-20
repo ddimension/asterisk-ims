@@ -1,3 +1,40 @@
+asterisk-ims (0.4.0+sw6.0.1.6.deb13u9-0~av1) trixie; urgency=medium
+
+  * res_pjsip_ims: video calls (GSMA IR.94). With h264 allowed on the
+    line's endpoint the line registers and calls with ;video; the
+    network's m=video in RTP/AVPF reaches Asterisk as RTP/AVP, ours goes
+    out in the network's profile (RTP/AVPF with NACK/PLI/FIR feedback when
+    ours to choose) with b=AS and an H.264 fmtp. Options video, video_as,
+    video_avpf, video_fmtp, in the carrier layers. Telekom DE refuses any
+    INVITE with a video stream (488): its SIMs default to video = no.
+    Elsewhere a 488 to a video offer makes the next call to that number
+    go without video; answered so for two numbers, the SIM offers none
+    from then on, kept per IMSI in AstDB (ims/video_refused).
+  * res_pjsip_ims: a TCP listener of a line is destroyed only after the
+    connections it accepted. A connection the P-CSCF kept open pointed to
+    the freed listener, and the next request on it crashed Asterisk
+    (after a module unload, 2026-12-20; also possible after a tunnel
+    loss). The listener is bound to the wildcard of the line's netns
+    (ims-netd: socket ... any) and kept across tunnels; a new netns gets
+    a new one. A module unload with connections that do not close is
+    refused.
+  * res_pjsip_ims: SMS over IP (TS 24.341). Sending on by default:
+    MessageSend(ims:<number>@<line>) and `ims send sms`, GSM 7-bit or
+    UCS-2, up to 16 parts. Receiving off by default (sms_receive): the
+    network keeps delivering to the modem; on, SMS go into the endpoint's
+    message_context, concatenated ones joined. Options smsc (known for
+    Telekom, Vodafone, O2 DE), sms_psi.
+  * ims-netd runs as its own system user ims-netd, with only
+    CAP_NET_ADMIN, CAP_SYS_ADMIN and CAP_CHOWN (ambient): /run/netns
+    writable through a tmpfiles ACL, charon's vici socket in the group
+    ims-netd (a drop-in for strongswan.service), root's password files
+    in /etc/ims-netd/credentials become ims-netd's at the upgrade. A
+    reader's rsim-card gets none of the capabilities.
+  * strongswan-ims-plugins: ims-pcscf gives its state directory and files
+    the group ims-netd (charon.plugins.ims-pcscf.group).
+
+ -- André Valentin <avalentin@marcant.net>  Sun, 20 Dec 2026 08:00:00 +0100
+
 asterisk-ims (0.3.2+sw6.0.1.6.deb13u9-0~av1) trixie; urgency=medium
 
   * res_pjsip_ims: responses to the network's requests over UDP go to the

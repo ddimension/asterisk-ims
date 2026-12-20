@@ -1019,7 +1019,7 @@ int tunnel_ue_addr(const struct tunnels *ts, int i, int family, union ims_addr *
 	return 0;
 }
 
-int tunnel_socket(struct tunnels *ts, int i, int family, int type, uint16_t port)
+int tunnel_socket(struct tunnels *ts, int i, int family, int type, uint16_t port, int any)
 {
 	union ims_addr a;
 	struct sockaddr_storage ss = { 0 };
@@ -1040,14 +1040,16 @@ int tunnel_socket(struct tunnels *ts, int i, int family, int type, uint16_t port
 
 		s4->sin_family = AF_INET;
 		s4->sin_port = htons(port);
-		s4->sin_addr = a.v4;
+		if (!any)
+			s4->sin_addr = a.v4;
 		sl = sizeof(*s4);
 	} else {
 		struct sockaddr_in6 *s6 = (struct sockaddr_in6 *)&ss;
 
 		s6->sin6_family = AF_INET6;
 		s6->sin6_port = htons(port);
-		s6->sin6_addr = a.v6;
+		if (!any)
+			s6->sin6_addr = a.v6;
 		sl = sizeof(*s6);
 		setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &one, sizeof(one));
 	}

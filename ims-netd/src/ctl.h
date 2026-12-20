@@ -31,9 +31,10 @@
  *          | "ERR not_reserved\n" | "ERR xfrm\n" (the kernel's reason in
  *          the journal)
  *   sa-clear <line> <slot>   -> "OK\n"
- *   socket <line> <udp|tcp> <4|6> <port>
+ *   socket <line> <udp|tcp> <4|6> <port> [any]
  *       -> "OK\n" with the socket attached (SCM_RIGHTS): made in the
- *          line's netns, bound to its inner address and the port
+ *          line's netns, bound to its inner address (any: the
+ *          wildcard, still needing the tunnel up) and the port
  *       | "ERR addr_in_use\n" | "ERR socket\n"
  *   sa-*, socket without the line's tunnel up (or with tunnel = no)
  *       -> "ERR tunnel_down\n"; imsaka needs no tunnel

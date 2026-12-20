@@ -9,7 +9,7 @@ find_path(ASTERISK_INCLUDE asterisk.h REQUIRED)
 set(AST_MODDIR "${CMAKE_INSTALL_LIBDIR}/asterisk/modules" CACHE PATH
 	"where Asterisk loads its modules from")
 
-add_library(res_pjsip_ims MODULE res_pjsip_ims.c)
+add_library(res_pjsip_ims MODULE res_pjsip_ims.c sms_pdu.c)
 set_target_properties(res_pjsip_ims PROPERTIES PREFIX "")
 target_include_directories(res_pjsip_ims PRIVATE ${ASTERISK_INCLUDE})
 target_link_libraries(res_pjsip_ims PRIVATE PkgConfig::ASTPJ)
@@ -19,5 +19,10 @@ target_compile_definitions(res_pjsip_ims PRIVATE
 target_compile_options(res_pjsip_ims PRIVATE -Wno-unused-parameter -Wno-sign-compare
 	-Wno-shadow -Wno-missing-field-initializers -Wno-format-nonliteral)
 install(TARGETS res_pjsip_ims LIBRARY DESTINATION ${AST_MODDIR})
+
+# the SMS PDUs, without Asterisk
+add_executable(sms_pdu_test tests/sms_pdu_test.c sms_pdu.c)
+target_include_directories(sms_pdu_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+add_test(NAME sms_pdu COMMAND sms_pdu_test)
 install(FILES configs/res_pjsip_ims.conf.sample configs/pjsip_ims.conf.sample
 	DESTINATION ${CMAKE_INSTALL_DATADIR}/asterisk-ims)

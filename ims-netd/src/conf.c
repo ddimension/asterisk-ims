@@ -373,9 +373,10 @@ int conf_password(const struct line_conf *l, char *out, size_t len, char *err, s
 		return -1;
 	}
 	if (fstat(fd, &st) < 0 || !S_ISREG(st.st_mode) ||
-	    (!l->password_credential[0] && ((st.st_mode & 077) || st.st_uid != geteuid()))) {
+	    (!l->password_credential[0] && ((st.st_mode & 077) || (st.st_uid != geteuid() && geteuid())))) {
+		/* root (ims-netd -t by the admin) reads the service user's file */
 		close(fd);
-		snprintf(err, errlen, "%s: must be a regular file of ours, mode 0600 or tighter", path);
+		snprintf(err, errlen, "%s: must be a regular file of ims-netd's user, mode 0600 or tighter", path);
 		return -1;
 	}
 	got = read(fd, out, len - 1);

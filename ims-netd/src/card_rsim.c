@@ -26,6 +26,7 @@
 #include <string.h>
 #include <time.h>
 #include <unistd.h>
+#include <sys/prctl.h>
 #include <sys/wait.h>
 
 #include <json-c/json.h>
@@ -120,6 +121,9 @@ static int helper_start(struct card_rsim *r)
 		dup2(in[0], 0);
 		dup2(out[1], 1);
 		signal(SIGPIPE, SIG_DFL);
+		/* the reader's helper needs none of our capabilities (ambient
+		 * ones would pass to it) */
+		prctl(PR_CAP_AMBIENT, PR_CAP_AMBIENT_CLEAR_ALL, 0, 0, 0);
 		execlp(r->bin, r->bin, r->spec, (char *)NULL);
 		_exit(127);
 	}

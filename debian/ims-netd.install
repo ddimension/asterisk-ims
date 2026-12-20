@@ -3,3 +3,5 @@ usr/sbin/ims-netctl
 ims-netd/dist/ims-netd.conf usr/share/ims-netd/
 ims-netd/dist/ims-netd.service usr/lib/systemd/system/
 strongswan/conf/asterisk-ims.conf etc/strongswan.d/
+ims-netd/dist/vici-group usr/lib/ims-netd/
+ims-netd/dist/strongswan.service.d/ims-netd.conf usr/lib/systemd/system/strongswan.service.d/

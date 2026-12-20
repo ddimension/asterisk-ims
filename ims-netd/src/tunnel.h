@@ -113,10 +113,12 @@ int tunnel_ue_addr(const struct tunnels *ts, int i, int family, union ims_addr *
 
 /*
  * A socket of tunnel i's netns (SOCK_DGRAM or SOCK_STREAM), bound to the
- * inner address of that family and the port, SO_REUSEADDR, close-on-exec:
- * what Asterisk's SIP transports get over SCM_RIGHTS. fd or -errno.
+ * inner address of that family (any: the wildcard, which keeps serving
+ * the netns across tunnels and inner addresses) and the port,
+ * SO_REUSEADDR, close-on-exec: what Asterisk's SIP transports get over
+ * SCM_RIGHTS. fd or -errno.
  */
-int tunnel_socket(struct tunnels *ts, int i, int family, int type, uint16_t port);
+int tunnel_socket(struct tunnels *ts, int i, int family, int type, uint16_t port, int any);
 
 /* the line's ePDG: its epdg setting, else the 3GPP FQDN (TS 23.003 19.4.2.9) */
 void tunnel_epdg_name(const struct conf *c, const struct line_conf *lc, const struct card_identity *id,

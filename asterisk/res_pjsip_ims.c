@@ -63,6 +63,13 @@
 #include "asterisk/manager.h"
 #include "asterisk/sorcery.h"
 #include "asterisk/callerid.h"
+#include "asterisk/astdb.h"
+#include "asterisk/message.h"
+
+#include "sms_pdu.h"
+
+/* AstDB family: IMSIs whose network refuses video offers */
+#define VIDEO_DB "ims/video_refused"
 
 #define CONFIG_FILE "res_pjsip_ims.conf"
 #define CTL_DEFAULT "/run/ims-netd/ctl"
@@ -84,7 +91,9 @@ static const char *const EALGS[] = { "null", "aes-cbc", "des-ede3-cbc" };
  * matches the card (file order, the later wins). `ims show config` gives
  * each value with its layer. The line-only keys (endpoint, exten, ports)
  * are not among them. */
-enum { O_PANI, O_UA, O_EXPIRES, O_CC, O_ALGS, O_EALGS, O_T1, O_T2, O_REGEVENT, O_PRECOND, O_COUNT };
+enum { O_PANI, O_UA, O_EXPIRES, O_CC, O_ALGS, O_EALGS, O_T1, O_T2, O_REGEVENT, O_PRECOND,
+	O_VIDEO, O_VIDEO_AS, O_VIDEO_AVPF, O_VIDEO_FMTP, O_SMS_SEND, O_SMS_RECEIVE, O_SMSC, O_SMS_PSI,
+	O_COUNT };
 
 static const struct {
 	const char *name, *def;
@@ -99,6 +108,29 @@ static const struct {
 	[O_T2] = { "t2", "4000" },
 	[O_REGEVENT] = { "reg_event", "yes" },
 	[O_PRECOND] = { "preconditions", "yes" },
+	/* video (GSMA IR.94): auto = when the line's endpoint allows a video
+	 * codec (allow = ...,h264), no = never */
+	[O_VIDEO] = { "video", "auto" },
+	[O_VIDEO_AS] = { "video_as", "1000" },
+	[O_VIDEO_AVPF] = { "video_avpf", "yes" },
+	/* H.264's fmtp where Asterisk sends none: Constrained Baseline level
+	 * 3.1, single NAL and non-interleaved (IR.94 2.3.3, RFC 6184) */
+	[O_VIDEO_FMTP] = { "video_fmtp", "profile-level-id=42C01F;packetization-mode=1" },
+	/* SMS over IP (TS 24.341): sending through MessageSend(ims:...), and
+	 * receiving, off by default: then the network keeps giving them to the
+	 * modem (wwand), as without asterisk-ims */
+	[O_SMS_SEND] = { "sms_send", "yes" },
+	[O_SMS_RECEIVE] = { "sms_receive", "no" },
+	[O_SMSC] = { "smsc", "" },
+	[O_SMS_PSI] = { "sms_psi", "" },
+};
+
+/* the SMS centres of the networks this ran on (public numbers): the
+ * default of smsc where the SIM's IMSI starts so */
+static const struct { const char *imsi, *smsc, *name; } SMSCS[] = {
+	{ "26201", "+491710760000", "Telekom DE" },
+	{ "26202", "+491722270333", "Vodafone DE" },
+	{ "26203", "+491770610000", "O2 DE" },
 };
 
 #define MAX_SIMS 32
@@ -162,6 +194,23 @@ struct resp {
 	int retry_after;              /* Retry-After seconds, 0 if none */
 };
 
+#define SMS_MAX_TX 8
+#define SMS_MAX_CAT 8
+struct sms_tx {
+	char call_id[64], branch[48];
+	int used, got, code;
+	char reason[64];
+};
+struct sms_wait {
+	int used, mr, done, mti, cause;
+};
+struct sms_cat {
+	char sender[48], timestamp[32];
+	int ref, total, got;
+	time_t first;
+	char part[SMS_MAX_PARTS][SMS_PART_TEXT];
+};
+
 struct ims_line {
 	/* configuration */
 	char name[32];                /* ims-netd's line */
@@ -171,10 +220,35 @@ struct ims_line {
 	char pani[128];
 	char user_agent[80];
 	int port_us, port_uc[2];
+	uint64_t tcp_cookie;          /* the netns of the TCP listener */
+	uint64_t tcp_cookie_next;
+	int tcp_af;
+	pjsip_tpfactory *tcp_next;    /* tcp_create_task's result */
 	int req_expires;              /* the Expires we ask for */
 	int algs[4], nalgs, ealgs[4], nealgs;   /* sec-agree, offered in order */
 	int t1, t2;                   /* SIP timers, ms */
 	int reg_event, precond;
+	int video_opt, video_as, video_avpf;
+	char video_fmtp[160];
+	/* a 488 to a video offer may be the callee's or the network's: the
+	 * next call to that number (v488_to, its digits) goes without video,
+	 * and only when that one is answered is video_refused latched (kept
+	 * per IMSI in AstDB, VIDEO_DB). Under lock. */
+	int video_refused;
+	char v488_to[32];
+	char v488_ok[32];             /* the first number confirmed so */
+	/* SMS: the options; the MESSAGE transactions of ours (sms_tx), the
+	 * parts waiting for the network's RP-ACK (sms_wait), the MT parts of
+	 * a concatenated SMS (sms_cat), the MT MESSAGEs seen (Call-ID CSeq).
+	 * Under lock. */
+	int sms_send, sms_recv;
+	char smsc[24], sms_psi[128];
+	struct sms_tx sms_tx[SMS_MAX_TX];
+	struct sms_wait sms_wait[SMS_MAX_TX];
+	int sms_mr;
+	struct sms_cat *sms_cat[SMS_MAX_CAT];
+	char sms_seen[16][128];
+	int sms_seen_n;
 	char opt[O_COUNT][160];       /* the effective values ... */
 	char origin[O_COUNT][80];     /* ... and their layer */
 	struct ast_variable *vars;    /* the line's section */
@@ -365,14 +439,20 @@ static int kv(const char *text, const char *key, char *out, size_t len)
 }
 
 /* a socket of the line's netns, bound to its inner address and port */
-static int netd_socket(struct ims_line *l, const char *kind, int port)
+static int netd_socket_ex(struct ims_line *l, const char *kind, int port, int any)
 {
 	char req[128], ans[256];
 	int fd, r;
 
-	snprintf(req, sizeof(req), "socket %s %s %d %d", l->name, kind,
-		l->af == AF_INET6 ? 6 : 4, port);
+	snprintf(req, sizeof(req), "socket %s %s %d %d%s", l->name, kind,
+		l->af == AF_INET6 ? 6 : 4, port, any ? " any" : "");
 	r = ctl_call(req, ans, sizeof(ans), &fd, 5);
+	if (any && r == 1 && !strncmp(ans, "ERR invalid", 11)) {
+		/* an ims-netd before 0.4.0: no wildcard, the inner address */
+		LOG(LOG_NOTICE, l, "ims-netd without wildcard sockets (update it): TCP on the inner address");
+		snprintf(req, sizeof(req), "socket %s %s %d %d", l->name, kind, l->af == AF_INET6 ? 6 : 4, port);
+		r = ctl_call(req, ans, sizeof(ans), &fd, 5);
+	}
 	if (r || fd < 0) {
 		LOG(LOG_WARNING, l, "ims-netd %s %d: %s", kind, port, r < 0 ? "unreachable" : ans);
 		if (fd >= 0)
@@ -380,6 +460,17 @@ static int netd_socket(struct ims_line *l, const char *kind, int port)
 		return -1;
 	}
 	return fd;
+}
+
+static int netd_socket(struct ims_line *l, const char *kind, int port)
+{
+	return netd_socket_ex(l, kind, port, 0);
+}
+
+/* bound to the wildcard of the line's netns */
+static int netd_socket_any(struct ims_line *l, const char *kind, int port)
+{
+	return netd_socket_ex(l, kind, port, 1);
 }
 
 /* ---- small SIP text helpers ---------------------------------------------- */
@@ -703,6 +794,22 @@ static int exchange(struct ims_line *l, int fd, int dport, const char *buf, cons
 	return exchange_ex(l, fd, dport, buf, branch, 0, 64 * l->t1);
 }
 
+/* video calls: the option allows them and the endpoint has a video codec */
+static int line_video(struct ims_line *l)
+{
+	struct ast_sip_endpoint *ep;
+	int v;
+
+	if (!l->video_opt)
+		return 0;
+	ep = ast_sorcery_retrieve_by_id(ast_sip_get_sorcery(), "endpoint", l->endpoint);
+	v = ep && ep->media.codecs && ast_format_cap_has_type(ep->media.codecs, AST_MEDIA_TYPE_VIDEO);
+	ao2_cleanup(ep);
+	return v;
+}
+
+/* ;video (RFC 3840) tells the network this UE takes video calls (GSMA
+ * IR.94 2.2.1), in the REGISTER and in the dialogs alike */
 static void contact_hdr(struct ims_line *l, char *out, size_t len, int expires)
 {
 	char hp[96], ex[24] = "", inst[128] = "";
@@ -712,7 +819,10 @@ static void contact_hdr(struct ims_line *l, char *out, size_t len, int expires)
 		snprintf(ex, sizeof(ex), ";expires=%d", expires);
 	if (*l->instance)
 		snprintf(inst, sizeof(inst), ";+sip.instance=\"<%s>\"", l->instance);
-	snprintf(out, len, "<sip:%s@%s>%s%s;+g.3gpp.icsi-ref=\"%s\"", l->imsi, hp, ex, inst, MMTEL);
+	/* +g.3gpp.smsip (TS 24.341 5.3.1.2): SMS for us over IMS, only when
+	 * receiving them; else the network keeps sending them to the modem */
+	snprintf(out, len, "<sip:%s@%s>%s%s;+g.3gpp.icsi-ref=\"%s\"%s%s", l->imsi, hp, ex, inst, MMTEL,
+		line_video(l) ? ";video" : "", l->sms_recv ? ";+g.3gpp.smsip" : "");
 }
 
 /* Authorization for REGISTER: empty before a challenge, else the digest
@@ -858,48 +968,366 @@ static int tp_destroy_task(void *data)
 	return 0;
 }
 
+static int same_addr(const pj_str_t *host, const char *a);
+
+/* ---- the TCP listeners ----------------------------------------------------
+ * One listener per line, on the wildcard of the line's netns and port_us: it
+ * serves every tunnel and inner address of that netns, so a new tunnel
+ * binds nothing again. A connection it accepted keeps a pointer to it
+ * (tp->factory; Asterisk's message filter reads the listener's address from
+ * it for every message sent), so a listener is destroyed only after the
+ * DESTROY of all its connections: else the next request on a connection the
+ * P-CSCF kept open read freed memory (Asterisk crashed after a module
+ * unload, 2026-12-20). That happens when the netns is a new one (ims-netd
+ * restarted; the old connections are dead) and at unload.
+ *
+ * The connections are tracked by their local port (one of our port_us), and
+ * each holds a reference of ours from CONNECTED on (as Asterisk's transport
+ * management does) until we close it or it disconnects: so a pointer in the
+ * table is valid outside tcp_lock, and no pjsip call is made under it. */
+#define MAX_TCP_FACTS (MAX_LINES * 4)
+#define MAX_TCP_CONNS 512
+AST_MUTEX_DEFINE_STATIC(tcp_lock);
+static struct tcp_fact {
+	pjsip_tpfactory *f;
+	int pending;                  /* reserved for a listener on port, starting */
+	int port;
+	char inner[INET6_ADDRSTRLEN]; /* its connections' local address */
+	int down;                     /* retired: destroyed once its connections are */
+	int unsafe;                   /* a connection went untracked: never freed */
+} tcp_facts[MAX_TCP_FACTS];
+static struct {
+	pjsip_tpfactory *f;
+	pjsip_transport *tp;
+	int ref;                      /* our reference is held */
+} tcp_conns[MAX_TCP_CONNS];
+static int tcp_tasks;             /* tasks of ours queued, for unload */
+
+static struct tcp_fact *tcp_fact_find(pjsip_tpfactory *f)
+{
+	int i;
+
+	for (i = 0; f && i < MAX_TCP_FACTS; i++)
+		if (tcp_facts[i].f == f)
+			return &tcp_facts[i];
+	return NULL;
+}
+
+/* the listener of a connection, if one of ours: known, or the one starting
+ * on its local port (a connection may come before start3 returned) */
+static struct tcp_fact *tcp_fact_conn(pjsip_transport *tp)
+{
+	struct tcp_fact *t = tcp_fact_find(tp->factory);
+	int i;
+
+	for (i = 0; !t && tp->factory && i < MAX_TCP_FACTS; i++)
+		if (tcp_facts[i].pending && !tcp_facts[i].f && tcp_facts[i].port == tp->local_name.port
+		    && same_addr(&tp->local_name.host, tcp_facts[i].inner)) {
+			t = &tcp_facts[i];
+			t->f = tp->factory;
+		}
+	return t;
+}
+
+/* connections of f still not destroyed */
+static int tcp_count_locked(pjsip_tpfactory *f)
+{
+	int j, n = 0;
+
+	for (j = 0; j < MAX_TCP_CONNS; j++)
+		n += tcp_conns[j].tp && tcp_conns[j].f == f;
+	return n;
+}
+
+/* destroys a retired listener whose connections are all gone */
 static int tcp_destroy_task(void *data)
 {
 	pjsip_tpfactory *f = data;
+	struct tcp_fact *t;
 
+	ast_mutex_lock(&tcp_lock);
+	t = tcp_fact_find(f);
+	if (!t || !t->down || t->unsafe || tcp_count_locked(f)) {
+		ast_mutex_unlock(&tcp_lock);
+		return -1;
+	}
+	memset(t, 0, sizeof(*t));
+	ast_mutex_unlock(&tcp_lock);
 	f->destroy(f);
 	return 0;
 }
 
+static int tcp_destroy_async(void *data)
+{
+	tcp_destroy_task(data);
+	ast_atomic_fetchadd_int(&tcp_tasks, -1);
+	return 0;
+}
+
+static void tcp_push(int (*task)(void *), void *data)
+{
+	ast_atomic_fetchadd_int(&tcp_tasks, 1);
+	if (ast_sip_push_task(NULL, task, data))
+		ast_atomic_fetchadd_int(&tcp_tasks, -1);
+}
+
+/* drops our reference of a connection: it disconnected, or we close it */
+static int tcp_release_async(void *data)
+{
+	pjsip_transport *tp = data;
+	int j, held = 0;
+
+	ast_mutex_lock(&tcp_lock);
+	for (j = 0; j < MAX_TCP_CONNS; j++)
+		if (tcp_conns[j].tp == tp && tcp_conns[j].ref) {
+			tcp_conns[j].ref = 0;
+			held = 1;
+		}
+	ast_mutex_unlock(&tcp_lock);
+	if (held)
+		pjsip_transport_dec_ref(tp);
+	ast_atomic_fetchadd_int(&tcp_tasks, -1);
+	return 0;
+}
+
+static int tcp_shutdown_async(void *data)
+{
+	pjsip_transport *tp = data;
+
+	pjsip_transport_shutdown2(tp, PJ_TRUE);
+	pjsip_transport_dec_ref(tp);
+	ast_atomic_fetchadd_int(&tcp_tasks, -1);
+	return 0;
+}
+
+static void tcp_state_cb(pjsip_transport *tp, pjsip_transport_state state,
+	const pjsip_transport_state_info *info)
+{
+	pjsip_tpfactory *gone = NULL;
+	struct tcp_fact *t;
+	int j;
+
+	if (tp->key.type != PJSIP_TRANSPORT_TCP && tp->key.type != PJSIP_TRANSPORT_TCP6)
+		return;
+	if (state == PJSIP_TP_STATE_CONNECTED) {
+		if (tp->dir != PJSIP_TP_DIR_INCOMING)
+			return;
+		ast_mutex_lock(&tcp_lock);
+		if (!(t = tcp_fact_conn(tp))) {
+			ast_mutex_unlock(&tcp_lock);   /* not one of our listeners */
+			return;
+		}
+		for (j = 0; j < MAX_TCP_CONNS && tcp_conns[j].tp; j++)
+			;
+		if (j < MAX_TCP_CONNS) {
+			tcp_conns[j].f = tp->factory;
+			tcp_conns[j].tp = tp;
+			tcp_conns[j].ref = 1;
+			pjsip_transport_add_ref(tp);
+			ast_mutex_unlock(&tcp_lock);
+			return;
+		}
+		/* untracked: its listener is never freed; the connection is
+		 * closed, not here inside pjsip's accept path */
+		t->unsafe = 1;
+		ast_mutex_unlock(&tcp_lock);
+		ast_log(LOG_WARNING, "more than %d IMS TCP connections, one closed\n", MAX_TCP_CONNS);
+		pjsip_transport_add_ref(tp);
+		ast_atomic_fetchadd_int(&tcp_tasks, 1);
+		if (ast_sip_push_task(NULL, tcp_shutdown_async, tp)) {
+			ast_atomic_fetchadd_int(&tcp_tasks, -1);
+			pjsip_transport_dec_ref(tp);
+		}
+		return;
+	}
+	if (state == PJSIP_TP_STATE_DISCONNECTED || state == PJSIP_TP_STATE_SHUTDOWN) {
+		ast_mutex_lock(&tcp_lock);
+		for (j = 0; j < MAX_TCP_CONNS && tcp_conns[j].tp != tp; j++)
+			;
+		ast_mutex_unlock(&tcp_lock);
+		if (j < MAX_TCP_CONNS)
+			tcp_push(tcp_release_async, tp);
+		return;
+	}
+	if (state == PJSIP_TP_STATE_DESTROY) {
+		ast_mutex_lock(&tcp_lock);
+		for (j = 0; j < MAX_TCP_CONNS; j++)
+			if (tcp_conns[j].tp == tp) {
+				pjsip_tpfactory *f = tcp_conns[j].f;
+
+				memset(&tcp_conns[j], 0, sizeof(tcp_conns[j]));
+				if ((t = tcp_fact_find(f)) && t->down && !t->unsafe && !tcp_count_locked(f))
+					gone = f;
+			}
+		ast_mutex_unlock(&tcp_lock);
+		if (gone)
+			tcp_push(tcp_destroy_async, gone);
+	}
+}
+
+static struct ast_sip_tpmgr_state_callback tcp_state = { .cb = tcp_state_cb };
+
+/* the listener's connections closed at once (their users get DISCONNECTED);
+ * each is destroyed when its last reference goes */
+static int tcp_close_conns_task(void *data)
+{
+	pjsip_tpfactory *f = data;
+	pjsip_transport *tps[MAX_TCP_CONNS];
+	int j, n = 0;
+
+	ast_mutex_lock(&tcp_lock);
+	for (j = 0; j < MAX_TCP_CONNS; j++)
+		if (tcp_conns[j].tp && tcp_conns[j].f == f && tcp_conns[j].ref) {
+			tcp_conns[j].ref = 0;        /* ours now goes below */
+			tps[n++] = tcp_conns[j].tp;
+		}
+	ast_mutex_unlock(&tcp_lock);
+	for (j = 0; j < n; j++) {
+		pjsip_transport_shutdown2(tps[j], PJ_TRUE);
+		pjsip_transport_dec_ref(tps[j]);
+	}
+	return 0;
+}
+
+/* a listener retired: its connections closed, itself destroyed after the
+ * last one's DESTROY (now, if there are none) */
+static void tcp_retire(pjsip_tpfactory *f)
+{
+	struct tcp_fact *t;
+	int none;
+
+	ast_mutex_lock(&tcp_lock);
+	if ((t = tcp_fact_find(f)))
+		t->down = 1;
+	none = !tcp_count_locked(f);
+	ast_mutex_unlock(&tcp_lock);
+	ast_sip_push_task_wait_servant(NULL, tcp_close_conns_task, f);
+	if (none)
+		ast_sip_push_task_wait_servant(NULL, tcp_destroy_task, f);
+}
+
+/* any listeners not destroyed yet */
+static int tcp_facts_left(void)
+{
+	int i, n = 0;
+
+	ast_mutex_lock(&tcp_lock);
+	for (i = 0; i < MAX_TCP_FACTS; i++)
+		n += tcp_facts[i].f || tcp_facts[i].pending;
+	ast_mutex_unlock(&tcp_lock);
+	return n;
+}
+
+/* the netns a socket is in (0: unknown) */
+static uint64_t netns_cookie(int fd)
+{
+	uint64_t c = 0;
+	socklen_t cl = sizeof(c);
+
+#ifdef SO_NETNS_COOKIE
+	if (fd < 0 || getsockopt(fd, SOL_SOCKET, SO_NETNS_COOKIE, &c, &cl) < 0)
+		c = 0;
+#endif
+	return c;
+}
+
 /* pjsip's TCP transport takes its sockets from here (patch 9998): the
- * listener on port_us in the line's netns; no outgoing connections (our
- * requests go over UDP, and no other endpoint may reach into the netns) */
+ * listener on the wildcard and port_us in the line's netns; no outgoing
+ * connections (our requests go over UDP, and no other endpoint may reach
+ * into the netns) */
 static pj_status_t tcp_sock_create(void *user_data, int af, const pj_sockaddr *rem, pj_sock_t *sock)
 {
 	struct ims_line *l = user_data;
+	char kind[16];
 	int fd;
 
 	if (rem)
 		return PJ_ENOTSUP;
-	fd = netd_socket(l, "tcp", l->port_us);
+	snprintf(kind, sizeof(kind), "tcp");
+	fd = netd_socket_any(l, kind, l->port_us);
 	if (fd < 0)
 		return PJ_EUNKNOWN;
+	l->tcp_cookie_next = netns_cookie(fd);
 	*sock = fd;
 	return PJ_SUCCESS;
 }
 
+/* a new listener for the line into l->tcp_next: its table slot reserved
+ * first (connections are tracked from the first accept on), so none goes
+ * untracked or is left bound when the table is full */
 static int tcp_create_task(void *data)
 {
 	struct ims_line *l = data;
 	pjsip_tcp_transport_cfg cfg;
-	pj_str_t host = pj_str(l->inner);
+	pjsip_tpfactory *f = NULL;
+	struct tcp_fact *t = NULL;
+	int i;
 
-	pjsip_tcp_transport_cfg_default(&cfg, l->af == AF_INET6 ? pj_AF_INET6() : pj_AF_INET());
-	if (pj_sockaddr_init(cfg.af, &cfg.bind_addr, &host, l->port_us) != PJ_SUCCESS)
-		return -1;
-	cfg.addr_name.host = host;
-	cfg.addr_name.port = l->port_us;
-	cfg.sock_create = tcp_sock_create;
-	cfg.sock_create_user_data = l;
-	if (pjsip_tcp_transport_start3(ast_sip_get_pjsip_endpoint(), &cfg, &l->tcp) != PJ_SUCCESS) {
-		l->tcp = NULL;
+	l->tcp_next = NULL;
+	ast_mutex_lock(&tcp_lock);
+	for (i = 0; i < MAX_TCP_FACTS && !t; i++)
+		if (!tcp_facts[i].f && !tcp_facts[i].pending)
+			t = &tcp_facts[i];
+	if (t) {
+		memset(t, 0, sizeof(*t));
+		t->pending = 1;
+		t->port = l->port_us;
+		ast_copy_string(t->inner, l->inner, sizeof(t->inner));
+	}
+	ast_mutex_unlock(&tcp_lock);
+	if (!t) {
+		LOG(LOG_WARNING, l, "no TCP listener: %d kept for their connections", MAX_TCP_FACTS);
 		return -1;
 	}
+	/* bound to the wildcard of the netns by ims-netd, and no addr_name:
+	 * an accepted connection is named by its own local address (pjsip
+	 * gives it the listener's addr_name otherwise, which would stay the
+	 * first tunnel's inner address) */
+	pjsip_tcp_transport_cfg_default(&cfg, l->af == AF_INET6 ? pj_AF_INET6() : pj_AF_INET());
+	if (pj_sockaddr_init(cfg.af, &cfg.bind_addr, NULL, l->port_us) == PJ_SUCCESS) {
+		cfg.sock_create = tcp_sock_create;
+		cfg.sock_create_user_data = l;
+		if (pjsip_tcp_transport_start3(ast_sip_get_pjsip_endpoint(), &cfg, &f) != PJ_SUCCESS)
+			f = NULL;
+	}
+	ast_mutex_lock(&tcp_lock);
+	t->pending = 0;
+	if (f)
+		t->f = f;
+	else
+		memset(t, 0, sizeof(*t));
+	ast_mutex_unlock(&tcp_lock);
+	l->tcp_next = f;
+	return f ? 0 : -1;
+}
+
+/* the line's listener for this tunnel: kept in the same netns (cookie)
+ * and address family, else a new one and the old one retired. Without a
+ * cookie a new one is tried: in the same netns its bind fails (the old one
+ * holds the port), and the old one stays. */
+static int tcp_ensure(struct ims_line *l)
+{
+	uint64_t now = netns_cookie(l->fd_us);
+	pjsip_tpfactory *old = l->tcp;
+	int same_af = old && l->tcp_af == l->af;
+
+	if (same_af && now && now == l->tcp_cookie)
+		return 0;
+	if (ast_sip_push_task_wait_servant(NULL, tcp_create_task, l) || !l->tcp_next) {
+		if (same_af && !now) {
+			ast_debug(1, "[%s] TCP listener kept (same netns)\n", l->name);
+			return 0;
+		}
+		return -1;
+	}
+	ast_rwlock_wrlock(&lines_lock);
+	l->tcp = l->tcp_next;
+	l->tcp_af = l->af;
+	l->tcp_cookie = l->tcp_cookie_next;
+	l->tcp_next = NULL;
+	ast_rwlock_unlock(&lines_lock);
+	if (old)
+		tcp_retire(old);
 	return 0;
 }
 
@@ -933,21 +1361,18 @@ static void slot_close(struct ims_line *l, int n)
 static void line_teardown(struct ims_line *l)
 {
 	pjsip_transport *us;
-	pjsip_tpfactory *tcp;
 
+	/* the TCP listener stays: it serves the next tunnel of the netns too
+	 * (tcp_ensure), and goes only with the netns or at unload */
 	slot_close(l, 0);
 	slot_close(l, 1);
 	ast_rwlock_wrlock(&lines_lock);
 	us = l->tp_us;
-	tcp = l->tcp;
 	l->tp_us = NULL;
-	l->tcp = NULL;
 	l->cur = -1;
 	ast_rwlock_unlock(&lines_lock);
 	if (us)
 		ast_sip_push_task_wait_servant(NULL, tp_destroy_task, us);
-	if (tcp)
-		ast_sip_push_task_wait_servant(NULL, tcp_destroy_task, tcp);
 	l->fd_us = -1;
 	ast_mutex_lock(&l->lock);
 	l->impu[0] = l->number[0] = l->service_route[0] = '\0';
@@ -1058,6 +1483,32 @@ static int set_opt(struct ims_line *l, int o, const char *v, const char *origin)
 		if (!alg_list(v, EALGS, ARRAY_LEN(EALGS), ix, 4))
 			return -1;
 		break;
+	case O_VIDEO:
+		if (strcasecmp(v, "auto") && !ast_true(v) && !ast_false(v))
+			return -1;
+		break;
+	case O_VIDEO_AS:
+		n = atoi(v);
+		if (n < 1 || n > 100000)
+			return -1;
+		break;
+	case O_REGEVENT:
+	case O_PRECOND:
+	case O_VIDEO_AVPF:
+	case O_SMS_SEND:
+	case O_SMS_RECEIVE:
+		if (!ast_true(v) && !ast_false(v))
+			return -1;
+		break;
+	case O_SMSC:
+		if (*v && (strspn(v + (*v == '+'), "0123456789") != strlen(v + (*v == '+')) || strlen(v) < 4
+		    || strlen(v) > 21))
+			return -1;
+		break;
+	case O_SMS_PSI:
+		if (*v && strncasecmp(v, "sip:", 4) && strncasecmp(v, "tel:", 4))
+			return -1;
+		break;
 	}
 	ast_copy_string(tmp, v, sizeof(tmp));
 	ast_copy_string(l->opt[o], tmp, sizeof(l->opt[o]));
@@ -1079,6 +1530,16 @@ static void resolve_opts(struct ims_line *l, const char *imsi, const char *iccid
 
 	for (o = 0; o < O_COUNT; o++)
 		set_opt(l, o, OPTS[o].def, "default");
+	/* carriers known to need another default; the layers above still win */
+	if (*imsi && !strncmp(imsi, "26201", 5))
+		set_opt(l, O_VIDEO, "no", "default: Telekom DE refuses video offers (488)");
+	for (i = 0; *imsi && i < (int)ARRAY_LEN(SMSCS); i++)
+		if (!strncmp(imsi, SMSCS[i].imsi, strlen(SMSCS[i].imsi))) {
+			char why[80];
+
+			snprintf(why, sizeof(why), "default: %s", SMSCS[i].name);
+			set_opt(l, O_SMSC, SMSCS[i].smsc, why);
+		}
 	for (i = -1; i < nsims; i++) {
 		char origin[80];
 
@@ -1114,6 +1575,14 @@ static void resolve_opts(struct ims_line *l, const char *imsi, const char *iccid
 	l->nealgs = alg_list(l->opt[O_EALGS], EALGS, ARRAY_LEN(EALGS), l->ealgs, 4);
 	l->reg_event = ast_true(l->opt[O_REGEVENT]);
 	l->precond = ast_true(l->opt[O_PRECOND]);
+	l->video_opt = !ast_false(l->opt[O_VIDEO]);
+	l->video_as = atoi(l->opt[O_VIDEO_AS]);
+	l->video_avpf = ast_true(l->opt[O_VIDEO_AVPF]);
+	ast_copy_string(l->video_fmtp, l->opt[O_VIDEO_FMTP], sizeof(l->video_fmtp));
+	l->sms_send = ast_true(l->opt[O_SMS_SEND]);
+	l->sms_recv = ast_true(l->opt[O_SMS_RECEIVE]);
+	ast_copy_string(l->smsc, l->opt[O_SMSC], sizeof(l->smsc));
+	ast_copy_string(l->sms_psi, l->opt[O_SMS_PSI], sizeof(l->sms_psi));
 }
 
 static int load_identity(struct ims_line *l)
@@ -1148,6 +1617,13 @@ static int load_identity(struct ims_line *l)
 		snprintf(l->instance, sizeof(l->instance), "urn:gsma:imei:%.8s-%.6s-0", imei, imei + 8);
 	ast_copy_string(l->iccid, iccid, sizeof(l->iccid));
 	resolve_opts(l, imsi, iccid);
+	{
+		/* what this SIM's network taught us (session_incoming_response) */
+		char v[16];
+
+		l->video_refused = !ast_db_get(VIDEO_DB, imsi, v, sizeof(v));
+		l->v488_to[0] = l->v488_ok[0] = '\0';
+	}
 	ast_mutex_unlock(&l->lock);
 	return 0;
 }
@@ -1481,6 +1957,8 @@ static void do_subscribe(struct ims_line *l)
 	ast_mutex_unlock(&l->lock);
 }
 
+static void sms_cat_flush(struct ims_line *l);
+
 static void *line_thread(void *data)
 {
 	struct ims_line *l = data;
@@ -1521,7 +1999,7 @@ static void *line_thread(void *data)
 			l->tp_us = us;
 			l->fd_us = fd;
 			ast_rwlock_unlock(&lines_lock);
-			if (!us || ast_sip_push_task_wait_servant(NULL, tcp_create_task, l) || !l->tcp) {
+			if (!us || tcp_ensure(l)) {
 				set_detail(l, LS_DOWN, "sockets in the line's netns failed");
 				line_teardown(l);
 				line_sleep(l, backoff);
@@ -1588,6 +2066,7 @@ static void *line_thread(void *data)
 				break;
 			}
 			netd_silent = 0;
+			sms_cat_flush(l);   /* concatenated SMS whose parts stay away */
 			/* the reg event: renewed before it ends, after the network
 			 * ended it, and in the slot of a new registration */
 			if (l->reg_event && (time(NULL) >= l->sub_until - 60 || l->sub_slot != l->cur))
@@ -1703,13 +2182,828 @@ static void fill_resp(struct ims_line *l, pjsip_rx_data *rdata)
 	}
 }
 
+/* ---- video: RTP/AVPF on the network side --------------------------------
+ * IR.94 2.4.3 sends video over RTP/AVPF with RTCP feedback; Asterisk takes
+ * a stream only in the endpoint's profile (use_avpf), and the voice of IMS
+ * is RTP/AVP. So the network's m=video in RTP/AVPF reaches Asterisk as
+ * RTP/AVP, the profile the peer used is kept per dialog (vpeer), and
+ * our m=video goes out in it (sdp_video). */
+
+/* an SDP body's m=video lines in RTP/AVPF rewritten to RTP/AVP: -1 no video
+ * stream, 0 RTP/AVP, 1 RTP/AVPF. Runs in ims_module's on_rx, at the
+ * transport layer: before any module parses the SDP (pjsip caches the
+ * parse in rdata). A multipart body (IMS sends SDP alone) is left as is. */
+static int video_rx(pj_pool_t *pool, pjsip_msg *msg)
+{
+	pjsip_msg_body *b = msg->body;
+	const char *src, *end, *ln;
+	char *out, *o;
+	int found = -1;
+
+	if (!b || !b->data || !b->len || pj_stricmp2(&b->content_type.type, "application")
+	    || pj_stricmp2(&b->content_type.subtype, "sdp"))
+		return -1;
+	src = b->data;
+	end = src + b->len;
+	if (!(out = pj_pool_alloc(pool, b->len + 1)))
+		return -1;
+	o = out;
+	for (ln = src; ln < end; ) {
+		const char *nl = memchr(ln, '\n', end - ln), *le = nl ? nl + 1 : end;
+		size_t n = le - ln;
+
+		if (n > 8 && !strncmp(ln, "m=video ", 8)) {
+			const char *t = memchr(ln + 8, ' ', n - 8);
+
+			if (t && !(ln[8] == '0' && t == ln + 9)) {    /* not refused (port 0) */
+				if ((size_t)(le - t) > 10 && !strncmp(t, " RTP/AVPF ", 10)) {
+					memcpy(o, ln, t - ln + 8);       /* "... RTP/AVP" */
+					o += t - ln + 8;
+					memcpy(o, t + 9, le - t - 9);    /* " 96 ..." */
+					o += le - t - 9;
+					found = 1;
+					ln = le;
+					continue;
+				}
+				if (found < 0)
+					found = 0;
+			}
+		}
+		memcpy(o, ln, n);
+		o += n;
+		ln = le;
+	}
+	*o = '\0';
+	if (found == 1) {
+		b->data = out;
+		b->len = o - out;
+	}
+	return found;
+}
+
+/* the profile of the peer's video per dialog (Call-ID), taken where the
+ * message comes in: Asterisk may answer a re-INVITE before any session
+ * supplement sees it */
+#define MAX_VPEER 256
+AST_MUTEX_DEFINE_STATIC(vpeer_lock);
+static struct {
+	char cid[128];
+	int peer;
+	time_t used;
+} vpeers[MAX_VPEER];
+
+static void vpeer_set(const pj_str_t *cid, int peer)
+{
+	int i, k = -1;
+
+	if (!cid || !cid->slen || cid->slen >= (pj_ssize_t)sizeof(vpeers[0].cid))
+		return;
+	ast_mutex_lock(&vpeer_lock);
+	for (i = 0; i < MAX_VPEER && k < 0; i++)
+		if (!pj_strcmp2(cid, vpeers[i].cid))
+			k = i;
+	/* else a free slot, else the one used longest ago (a dialog that
+	 * ended without a session: an answered OPTIONS or MESSAGE with SDP) */
+	for (i = 0; i < MAX_VPEER && k < 0; i++)
+		if (!*vpeers[i].cid)
+			k = i;
+	if (k < 0)
+		for (k = 0, i = 1; i < MAX_VPEER; i++)
+			if (vpeers[i].used < vpeers[k].used)
+				k = i;
+	snprintf(vpeers[k].cid, sizeof(vpeers[k].cid), "%.*s", (int)cid->slen, cid->ptr);
+	vpeers[k].peer = peer;
+	vpeers[k].used = time(NULL);
+	ast_mutex_unlock(&vpeer_lock);
+}
+
+/* -1 none seen; del: forget it */
+static int vpeer_get(const pj_str_t *cid, int del)
+{
+	int i, v = -1;
+
+	if (!cid || !cid->slen)
+		return -1;
+	ast_mutex_lock(&vpeer_lock);
+	for (i = 0; i < MAX_VPEER; i++)
+		if (*vpeers[i].cid && !pj_strcmp2(cid, vpeers[i].cid)) {
+			v = vpeers[i].peer;
+			vpeers[i].used = time(NULL);
+			if (del)
+				vpeers[i].cid[0] = '\0';
+			break;
+		}
+	ast_mutex_unlock(&vpeer_lock);
+	return v;
+}
+
+
+/* ---- SMS over IP (3GPP TS 24.341) ----------------------------------------
+ * An SMS is an RP message (TS 24.011) in a MESSAGE, application/vnd.3gpp.sms,
+ * sent as the raw requests are (over the line's protected client port) but
+ * with transactions of its own (sms_tx), apart from REGISTER/SUBSCRIBE's.
+ * MO: RP-DATA with an SMS-SUBMIT to tel:<SC> (or sms_psi); the network
+ * answers 202, then sends the SC's RP-ACK or RP-ERROR in a MESSAGE of its
+ * own. MT (sms_receive): an RP-DATA with an SMS-DELIVER, answered 200, put
+ * into the dialplan as a message (after all parts of a concatenated one),
+ * and reported to the SC with an RP-ACK in a MESSAGE of ours (In-Reply-To).
+ * After wwand-ims' ue/smsip.uc. */
+#define SMS_CTYPE "application/vnd.3gpp.sms"
+#define SMS_TR1M_MS 45000             /* TS 24.011 10: waiting for RP-ACK */
+#define SMS_CAT_TTL 600               /* a concatenated SMS waits for its parts */
+
+static int sms_jobs;                  /* report threads and sends running, for unload */
+static int sms_stopping;              /* unload: no new SMS work */
+
+/* the answer to one of our MESSAGEs: under l->lock; 1 = ours */
+static int sms_tx_response(struct ims_line *l, pjsip_rx_data *rdata)
+{
+	int i;
+
+	for (i = 0; i < SMS_MAX_TX; i++) {
+		struct sms_tx *t = &l->sms_tx[i];
+
+		if (!t->used || pj_strcmp2(&rdata->msg_info.cid->id, t->call_id))
+			continue;
+		if (!t->got && rdata->msg_info.msg->line.status.code >= 200
+		    && !pj_strcmp2(&rdata->msg_info.via->branch_param, t->branch)) {
+			t->code = rdata->msg_info.msg->line.status.code;
+			pjstr_copy(t->reason, sizeof(t->reason), &rdata->msg_info.msg->line.status.reason);
+			t->got = 1;
+			ast_cond_broadcast(&l->cond);
+		}
+		return 1;
+	}
+	return 0;
+}
+
+/* one MESSAGE of ours with an RP message to uri, retransmitted as a
+ * non-INVITE client transaction (RFC 3261 17.1.2.2) until its final
+ * response: the status, -1 for none (or not registered) */
+static int sms_message(struct ims_line *l, const char *uri, const unsigned char *body, int blen,
+	const char *extra, char *reason, size_t rlen)
+{
+	char hdr[4096], branch[32], via[96], pc[96], route[1536], tag[16];
+	char server[sizeof(l->sa[0].server)];
+	struct sockaddr_storage ss = { 0 };
+	struct sms_tx *t = NULL;
+	struct timespec ts;
+	socklen_t sl;
+	char *buf;
+	int v, fd, port, hl, i, wait, total = 0, code = -1, af;
+
+	ast_mutex_lock(&l->lock);
+	v = l->cur;
+	if (v < 0 || l->state != LS_REGISTERED) {
+		ast_mutex_unlock(&l->lock);
+		snprintf(reason, rlen, "line not registered");
+		return -1;
+	}
+	for (i = 0; i < SMS_MAX_TX && !t; i++)
+		if (!l->sms_tx[i].used)
+			t = &l->sms_tx[i];
+	if (!t) {
+		ast_mutex_unlock(&l->lock);
+		snprintf(reason, rlen, "too many SMS transactions");
+		return -1;
+	}
+	memset(t, 0, sizeof(*t));
+	t->used = 1;
+	rnd_hex(branch, 8);
+	memmove(branch + 7, branch, 17);
+	memcpy(branch, "z9hG4bK", 7);
+	ast_copy_string(t->branch, branch, sizeof(t->branch));
+	rnd_hex(t->call_id, 12);
+	strcat(t->call_id, "@asterisk-ims");
+	rnd_hex(tag, 6);
+	hostport(l->inner, l->port_us, via, sizeof(via));
+	hostport(l->pcscf, l->sa[v].port_ps, pc, sizeof(pc));
+	snprintf(route, sizeof(route), "<sip:%s;lr>%s%s", pc, *l->service_route ? ", " : "", l->service_route);
+	ast_copy_string(server, l->sa[v].server, sizeof(server));
+	fd = l->sa[v].fd_uc;
+	port = l->sa[v].port_ps;
+	af = l->af;
+	if (af == AF_INET6) {
+		struct sockaddr_in6 *s6 = (struct sockaddr_in6 *)&ss;
+
+		s6->sin6_family = AF_INET6;
+		s6->sin6_port = htons(port);
+		inet_pton(AF_INET6, l->pcscf, &s6->sin6_addr);
+		sl = sizeof(*s6);
+	} else {
+		struct sockaddr_in *s4 = (struct sockaddr_in *)&ss;
+
+		s4->sin_family = AF_INET;
+		s4->sin_port = htons(port);
+		inet_pton(AF_INET, l->pcscf, &s4->sin_addr);
+		sl = sizeof(*s4);
+	}
+	hl = snprintf(hdr, sizeof(hdr),
+		"MESSAGE %s SIP/2.0\r\n"
+		"Via: SIP/2.0/UDP %s;branch=%s;rport\r\n"
+		"Max-Forwards: 70\r\n"
+		"Route: %s\r\n"
+		"From: <%s>;tag=%s\r\n"
+		"To: <%s>\r\n"
+		"Call-ID: %s\r\n"
+		"CSeq: 1 MESSAGE\r\n"
+		"%s"
+		"P-Preferred-Identity: <%s>\r\n"
+		"Request-Disposition: no-fork\r\n"
+		"Content-Type: " SMS_CTYPE "\r\n"
+		"Security-Verify: %s\r\n"
+		"Require: sec-agree\r\n"
+		"Proxy-Require: sec-agree\r\n"
+		"P-Access-Network-Info: %s\r\n"
+		"User-Agent: %s\r\n"
+		"Allow: " ALLOW "\r\n"
+		"Content-Length: %d\r\n\r\n",
+		uri, via, branch, route, l->impu, tag, uri, t->call_id, extra ? extra : "",
+		l->impu, server, l->pani, l->user_agent, blen);
+	ast_mutex_unlock(&l->lock);
+	if (hl <= 0 || hl >= (int)sizeof(hdr) || !(buf = ast_malloc(hl + blen))) {
+		ast_mutex_lock(&l->lock);
+		t->used = 0;
+		ast_mutex_unlock(&l->lock);
+		snprintf(reason, rlen, "MESSAGE too long");
+		return -1;
+	}
+	memcpy(buf, hdr, hl);
+	memcpy(buf + hl, body, blen);
+
+	wait = l->t1;
+	ast_mutex_lock(&l->lock);
+	while (total < 64 * l->t1 && !l->stop && !t->got) {
+		/* the socket is the slot's still (slot_close clears fd_uc under
+		 * the lock before it is closed) */
+		if (l->cur != v || l->sa[v].fd_uc != fd || fd < 0) {
+			snprintf(reason, rlen, "the line registered anew");
+			t->used = 0;
+			ast_mutex_unlock(&l->lock);
+			ast_free(buf);
+			return -1;
+		}
+		if (sendto(fd, buf, hl + blen, 0, (struct sockaddr *)&ss, sl) < 0)
+			LOG(LOG_WARNING, l, "SMS: sendto: %s", strerror(errno));
+		clock_gettime(CLOCK_REALTIME, &ts);
+		ts.tv_sec += wait / 1000;
+		ts.tv_nsec += (wait % 1000) * 1000000L;
+		if (ts.tv_nsec >= 1000000000L) {
+			ts.tv_sec++;
+			ts.tv_nsec -= 1000000000L;
+		}
+		while (!t->got && !l->stop)
+			if (ast_cond_timedwait(&l->cond, &l->lock, &ts) == ETIMEDOUT)
+				break;
+		total += wait;
+		wait = wait * 2 > l->t2 ? l->t2 : wait * 2;
+	}
+	if (t->got) {
+		code = t->code;
+		snprintf(reason, rlen, "%d %s", t->code, t->reason);
+	} else {
+		snprintf(reason, rlen, "no answer");
+	}
+	t->used = 0;
+	ast_mutex_unlock(&l->lock);
+	ast_free(buf);
+	return code;
+}
+
+/* an RP cause (TS 24.011 8.2.5.4) in words */
+static const char *rp_cause_name(int c)
+{
+	switch (c) {
+	case 1: return "unassigned number";
+	case 8: return "operator determined barring";
+	case 10: return "call barred";
+	case 21: return "short message transfer rejected";
+	case 22: return "memory capacity exceeded";
+	case 27: return "destination out of order";
+	case 28: return "unidentified subscriber";
+	case 29: return "facility rejected";
+	case 30: return "unknown subscriber";
+	case 38: return "network out of order";
+	case 41: return "temporary failure";
+	case 42: return "congestion";
+	case 47: return "resources unavailable";
+	case 50: return "requested facility not subscribed";
+	case 69: return "requested facility not implemented";
+	case 81: return "invalid short message transfer reference value";
+	case 95: return "invalid message";
+	case 111: return "protocol error";
+	case 127: return "interworking";
+	default: return "unspecified";
+	}
+}
+
+/* MO: one part to the SC, done when the network's RP-ACK is in. 0, or -1
+ * with why */
+static int sms_send_part(struct ims_line *l, const char *smsc, const char *psi, const struct sms_tpdu *tp,
+	char *why, size_t wlen)
+{
+	unsigned char body[300];
+	char uri[160], reason[96];
+	struct sms_wait *w = NULL;
+	struct timespec ts;
+	int i, k, n, mr = 0, code, r = -1;
+
+	ast_mutex_lock(&l->lock);
+	for (i = 0; i < SMS_MAX_TX && !w; i++)
+		if (!l->sms_wait[i].used)
+			w = &l->sms_wait[i];
+	/* a reference no part in flight has (TS 24.011 8.2.3) */
+	for (k = 0; w && k < 256; k++) {
+		int busy = 0;
+
+		mr = l->sms_mr = (l->sms_mr + 1) & 0xFF;
+		for (i = 0; i < SMS_MAX_TX; i++)
+			busy |= l->sms_wait[i].used && l->sms_wait[i].mr == mr;
+		if (!busy)
+			break;
+	}
+	if (w) {
+		memset(w, 0, sizeof(*w));
+		w->used = 1;
+		w->mr = mr;
+	}
+	ast_mutex_unlock(&l->lock);
+	if (!w) {
+		snprintf(why, wlen, "too many SMS in flight");
+		return -1;
+	}
+	n = sms_rp_data_mo(mr, smsc, tp->b, tp->len, body, sizeof(body));
+	if (n < 0) {
+		snprintf(why, wlen, "SMS centre %s is no number", smsc);
+		goto out;
+	}
+	if (*psi)
+		ast_copy_string(uri, psi, sizeof(uri));
+	else
+		snprintf(uri, sizeof(uri), "tel:%s", smsc);
+	code = sms_message(l, uri, body, n, NULL, reason, sizeof(reason));
+	if (code < 200 || code >= 300) {
+		snprintf(why, wlen, "MESSAGE: %s", reason);
+		goto out;
+	}
+	ast_mutex_lock(&l->lock);
+	if (!l->sms_recv) {
+		/* the network sends the SC's report only to a contact with
+		 * +g.3gpp.smsip (Telekom DE, 2026-12-20), which the line
+		 * registers only for sms_receive: the network's 202 is all */
+		ast_mutex_unlock(&l->lock);
+		r = 0;
+		goto out;
+	}
+	clock_gettime(CLOCK_REALTIME, &ts);
+	ts.tv_sec += SMS_TR1M_MS / 1000;
+	while (!w->done && !l->stop)
+		if (ast_cond_timedwait(&l->cond, &l->lock, &ts) == ETIMEDOUT)
+			break;
+	if (!w->done)
+		snprintf(why, wlen, "no RP-ACK from the SMS centre within %d s", SMS_TR1M_MS / 1000);
+	else if (w->mti == RP_ACK_N)
+		r = 0;
+	else
+		snprintf(why, wlen, "the SMS centre refused it: RP-ERROR cause %d (%s)", w->cause, rp_cause_name(w->cause));
+	ast_mutex_unlock(&l->lock);
+out:
+	ast_mutex_lock(&l->lock);
+	w->used = 0;
+	ast_mutex_unlock(&l->lock);
+	return r;
+}
+
+/* a whole SMS from the line: its parts in turn. 0, or -1 with why */
+static int sms_send_text(struct ims_line *l, const char *number, const char *text, char *why, size_t wlen)
+{
+	struct sms_tpdu tp[SMS_MAX_PARTS];
+	char smsc[24], psi[128], num[32];
+	int n, i, on;
+
+	ast_mutex_lock(&l->lock);
+	on = l->sms_send;
+	ast_copy_string(smsc, l->smsc, sizeof(smsc));
+	ast_copy_string(psi, l->sms_psi, sizeof(psi));
+	ast_mutex_unlock(&l->lock);
+	if (!on) {
+		snprintf(why, wlen, "sms_send = no");
+		return -1;
+	}
+	if (!*smsc) {
+		snprintf(why, wlen, "no SMS centre: set smsc");
+		return -1;
+	}
+	/* 00 is the international prefix too */
+	snprintf(num, sizeof(num), "%s%s", !strncmp(number, "00", 2) ? "+" : "",
+		!strncmp(number, "00", 2) ? number + 2 : number);
+	n = sms_encode_submit(num, text, ast_random() & 0xFF, tp, SMS_MAX_PARTS);
+	if (n < 0) {
+		snprintf(why, wlen, "not a number, or more than %d parts", SMS_MAX_PARTS);
+		return -1;
+	}
+	for (i = 0; i < n; i++)
+		if (sms_send_part(l, smsc, psi, &tp[i], why, wlen)) {
+			if (n > 1) {
+				char tmp[200];
+
+				snprintf(tmp, sizeof(tmp), "part %d of %d: %s", i + 1, n, why);
+				ast_copy_string(why, tmp, wlen);
+			}
+			return -1;
+		}
+	LOG(LOG_NOTICE, l, "SMS sent (%d part%s)", n, n > 1 ? "s" : "");
+	return 0;
+}
+
+/* Asterisk's message technology "ims": MessageSend(ims:<number>@<line>),
+ * the line its name or endpoint; ims:<number> takes the first line that
+ * sends SMS and is registered */
+static int sms_msg_send(const struct ast_msg *msg, const char *to, const char *from)
+{
+	char *dest = ast_strdupa(to), *at, why[200] = "";
+	const char *body = ast_msg_get_body(msg);
+	struct ims_line *l = NULL;
+	int i, r;
+
+	if (!strncasecmp(dest, "ims:", 4))
+		dest += 4;
+	if ((at = strrchr(dest, '@')))
+		*at++ = '\0';
+	ast_atomic_fetchadd_int(&sms_jobs, 1);
+	if (sms_stopping) {
+		ast_atomic_fetchadd_int(&sms_jobs, -1);
+		return -1;
+	}
+	ast_rwlock_rdlock(&lines_lock);
+	for (i = 0; i < nlines && !l; i++) {
+		struct ims_line *c = lines[i];
+
+		if (at ? (!strcasecmp(at, c->name) || !strcasecmp(at, c->endpoint))
+		       : (c->sms_send && c->state == LS_REGISTERED))
+			l = c;
+	}
+	if (!l) {
+		ast_rwlock_unlock(&lines_lock);
+		ast_log(LOG_WARNING, "SMS to %s: no such IMS line%s\n", to, at ? "" : " registered");
+		ast_atomic_fetchadd_int(&sms_jobs, -1);
+		return -1;
+	}
+	/* the line stays: lines go only at unload, after the message
+	 * technology is unregistered */
+	ast_rwlock_unlock(&lines_lock);
+	r = sms_send_text(l, dest, body ? body : "", why, sizeof(why));
+	if (r)
+		LOG(LOG_WARNING, l, "SMS not sent: %s", why);
+	ast_atomic_fetchadd_int(&sms_jobs, -1);
+	return r;
+}
+
+static const struct ast_msg_tech sms_msg_tech = {
+	.name = "ims",
+	.msg_send = sms_msg_send,
+};
+
+/* the report (RP-ACK or RP-ERROR) for an SMS for us, in a thread: the
+ * MESSAGE waits for its answer */
+struct sms_report {
+	struct ims_line *l;
+	char sc[256], in_reply_to[160];
+	unsigned char rp[16];
+	int len;
+};
+
+static void *sms_report_thread(void *data)
+{
+	struct sms_report *r = data;
+	char extra[200], reason[96];
+	int code;
+
+	snprintf(extra, sizeof(extra), "In-Reply-To: %s\r\n", r->in_reply_to);
+	code = sms_message(r->l, r->sc, r->rp, r->len, extra, reason, sizeof(reason));
+	if (code < 200 || code >= 300)
+		LOG(LOG_WARNING, r->l, "SMS: the report to the SMS centre: %s", reason);
+	ast_free(r);
+	ast_atomic_fetchadd_int(&sms_jobs, -1);
+	return NULL;
+}
+
+static void sms_report(struct ims_line *l, const char *sc, const pj_str_t *cid, const unsigned char *rp, int len)
+{
+	struct sms_report *r = ast_calloc(1, sizeof(*r));
+	pthread_t th;
+
+	if (!r)
+		return;
+	if (sms_stopping) {
+		LOG(LOG_WARNING, l, "SMS: unloading, no report to the SMS centre");
+		ast_free(r);
+		return;
+	}
+	r->l = l;
+	ast_copy_string(r->sc, sc, sizeof(r->sc));
+	pjstr_copy(r->in_reply_to, sizeof(r->in_reply_to), cid);
+	memcpy(r->rp, rp, len);
+	r->len = len;
+	ast_atomic_fetchadd_int(&sms_jobs, 1);
+	if (ast_pthread_create_detached_background(&th, NULL, sms_report_thread, r)) {
+		ast_atomic_fetchadd_int(&sms_jobs, -1);
+		ast_free(r);
+	}
+}
+
+/* an SMS for us into the dialplan: the endpoint's message_context (else
+ * its context), EXTEN the line's exten (else its number); 0 queued */
+static int sms_to_dialplan(struct ims_line *l, const char *sender, const char *text, const char *timestamp,
+	const char *sc)
+{
+	struct ast_sip_endpoint *ep = ast_sorcery_retrieve_by_id(ast_sip_get_sorcery(), "endpoint", l->endpoint);
+	struct ast_msg *m = ast_msg_alloc();
+	const char *ctx = ep ? (!ast_strlen_zero(ep->message_context) ? ep->message_context : ep->context) : "";
+	int r;
+
+	if (!m || ast_strlen_zero(ctx)) {
+		ao2_cleanup(ep);
+		if (m)
+			ast_msg_destroy(m);
+		return -1;
+	}
+	ast_msg_set_context(m, "%s", ctx);
+	ast_msg_set_exten(m, "%s", !ast_strlen_zero(l->exten) ? l->exten : l->number);
+	ast_msg_set_to(m, "ims:%s@%s", l->number, l->name);
+	ast_msg_set_from(m, "%s", sender);
+	ast_msg_set_body(m, "%s", text);
+	ast_msg_set_tech(m, "%s", "IMS");
+	ast_msg_set_endpoint(m, "%s", l->endpoint);
+	ast_msg_set_var(m, "IMS_LINE", l->name);
+	ast_msg_set_var(m, "SMS_TIMESTAMP", timestamp);
+	ast_msg_set_var(m, "SMS_CENTRE", sc);
+	ao2_cleanup(ep);
+	r = ast_msg_queue(m);
+	return r;
+}
+
+/* the text of a concatenated SMS's parts in hand, a missing one marked;
+ * c freed. NULL when out of memory */
+static char *sms_cat_text(struct sms_cat *c)
+{
+	char *out = ast_calloc(1, c->total * SMS_PART_TEXT + 64);
+	int i;
+
+	if (out)
+		for (i = 0; i < c->total; i++)
+			strcat(out, (c->got & (1 << i)) ? c->part[i] : "[...]");
+	ast_free(c);
+	return out;
+}
+
+/* concatenated SMS waiting longer than SMS_CAT_TTL for a part, taken out
+ * of the line (under l->lock): into the dialplan as they are, by the
+ * caller (sms_cat_flush), since each part was acknowledged */
+static int sms_cat_expired(struct ims_line *l, struct sms_cat **out, int max)
+{
+	time_t now = time(NULL);
+	int i, n = 0;
+
+	for (i = 0; i < SMS_MAX_CAT && n < max; i++)
+		if (l->sms_cat[i] && now - l->sms_cat[i]->first > SMS_CAT_TTL) {
+			out[n++] = l->sms_cat[i];
+			l->sms_cat[i] = NULL;
+		}
+	return n;
+}
+
+static int sms_to_dialplan(struct ims_line *l, const char *sender, const char *text, const char *timestamp,
+	const char *sc);
+
+static void sms_cat_flush(struct ims_line *l)
+{
+	struct sms_cat *x[SMS_MAX_CAT];
+	int i, n;
+
+	ast_mutex_lock(&l->lock);
+	n = sms_cat_expired(l, x, SMS_MAX_CAT);
+	ast_mutex_unlock(&l->lock);
+	for (i = 0; i < n; i++) {
+		char sender[48], ts[32], *text;
+		int got = __builtin_popcount(x[i]->got), total = x[i]->total;
+
+		ast_copy_string(sender, x[i]->sender, sizeof(sender));
+		ast_copy_string(ts, x[i]->timestamp, sizeof(ts));
+		LOG(LOG_WARNING, l, "SMS from %s: %d of %d parts after %d s, into the dialplan as it is",
+			sender, got, total, SMS_CAT_TTL);
+		if ((text = sms_cat_text(x[i]))) {
+			sms_to_dialplan(l, sender, text, ts, "");
+			ast_free(text);
+		}
+	}
+}
+
+/* a part of a concatenated SMS, under l->lock: the whole text when it was
+ * the last one (to free), else NULL. The oldest waiting one makes room. */
+static char *sms_cat_add(struct ims_line *l, const struct sms_deliver *d, char *ts, size_t tslen,
+	struct sms_cat **evicted)
+{
+	struct sms_cat *c = NULL;
+	int i, free_ix = -1;
+
+	*evicted = NULL;
+	for (i = 0; i < SMS_MAX_CAT; i++) {
+		struct sms_cat *x = l->sms_cat[i];
+
+		if (!x) {
+			if (free_ix < 0)
+				free_ix = i;
+			continue;
+		}
+		if (x->ref == d->ref && x->total == d->total && !strcmp(x->sender, d->sender))
+			c = x;
+	}
+	if (!c) {
+		if (free_ix < 0) {
+			for (i = 1, free_ix = 0; i < SMS_MAX_CAT; i++)
+				if (l->sms_cat[i]->first < l->sms_cat[free_ix]->first)
+					free_ix = i;
+			*evicted = l->sms_cat[free_ix];
+			l->sms_cat[free_ix] = NULL;
+		}
+		if (!(c = ast_calloc(1, sizeof(*c))))
+			return NULL;
+		l->sms_cat[free_ix] = c;
+		ast_copy_string(c->sender, d->sender, sizeof(c->sender));
+		ast_copy_string(c->timestamp, d->timestamp, sizeof(c->timestamp));
+		c->ref = d->ref;
+		c->total = d->total;
+		c->first = time(NULL);
+	}
+	ast_copy_string(c->part[d->part - 1], d->text, SMS_PART_TEXT);
+	c->got |= 1 << (d->part - 1);
+	if (c->got != (1 << c->total) - 1)
+		return NULL;
+	ast_copy_string(ts, c->timestamp, tslen);
+	for (i = 0; i < SMS_MAX_CAT; i++)
+		if (l->sms_cat[i] == c)
+			l->sms_cat[i] = NULL;
+	return sms_cat_text(c);
+}
+
+/* an RP message in a MESSAGE for the line (answered 200 already) */
+static void sms_rx(struct ims_line *l, pjsip_rx_data *rdata)
+{
+	pjsip_msg *msg = rdata->msg_info.msg;
+	pjsip_msg_body *b = msg->body;
+	struct sms_rp rp;
+	struct sms_deliver d;
+	unsigned char rep[16];
+	char sc[256] = "", scnum[24] = "", key[128], ts[32];
+	pj_str_t pai_n = pj_str("P-Asserted-Identity");
+	pjsip_generic_string_hdr *pai;
+	pjsip_fromto_hdr *from = rdata->msg_info.from;
+	char *whole = NULL;
+	int i, n, seen = 0, ok;
+
+	if (!b || sms_rp_parse(b->data, b->len, &rp)) {
+		LOG(LOG_WARNING, l, "SMS: a MESSAGE whose RP message does not parse");
+		return;
+	}
+	if (rp.mti == RP_ACK_N || rp.mti == RP_ERROR_N) {
+		ast_mutex_lock(&l->lock);
+		for (i = 0; i < SMS_MAX_TX; i++)
+			if (l->sms_wait[i].used && !l->sms_wait[i].done && l->sms_wait[i].mr == rp.mr) {
+				l->sms_wait[i].done = 1;
+				l->sms_wait[i].mti = rp.mti;
+				l->sms_wait[i].cause = rp.cause;
+				ast_cond_broadcast(&l->cond);
+				break;
+			}
+		ast_mutex_unlock(&l->lock);
+		if (i == SMS_MAX_TX)
+			ast_debug(1, "[%s] SMS: an RP result for no part of ours (MR %d)\n", l->name, rp.mr);
+		return;
+	}
+	if (rp.mti != RP_DATA_N) {
+		ast_debug(1, "[%s] SMS: RP message type %d not handled\n", l->name, rp.mti);
+		return;
+	}
+	/* a retransmitted MESSAGE is not a second SMS */
+	{
+		pjsip_cseq_hdr *cs = rdata->msg_info.cseq;
+
+		snprintf(key, sizeof(key), "%.*s %d", (int)rdata->msg_info.cid->id.slen, rdata->msg_info.cid->id.ptr,
+			cs ? cs->cseq : 0);
+	}
+	ast_mutex_lock(&l->lock);
+	for (i = 0; i < (int)ARRAY_LEN(l->sms_seen); i++)
+		seen |= !strcmp(l->sms_seen[i], key);
+	if (!seen) {
+		ast_copy_string(l->sms_seen[l->sms_seen_n], key, sizeof(l->sms_seen[0]));
+		l->sms_seen_n = (l->sms_seen_n + 1) % ARRAY_LEN(l->sms_seen);
+	}
+	ast_mutex_unlock(&l->lock);
+	if (seen)
+		return;
+	/* the report goes to the SC the network names */
+	pai = pjsip_msg_find_hdr_by_name(msg, &pai_n, NULL);
+	if (pai) {
+		char v[256], *lt, *gt;
+
+		pjstr_copy(v, sizeof(v), &pai->hvalue);
+		lt = strchr(v, '<');
+		gt = lt ? strchr(lt, '>') : NULL;
+		if (lt && gt) {
+			*gt = '\0';
+			ast_copy_string(sc, lt + 1, sizeof(sc));
+		} else {
+			ast_copy_string(sc, v, sizeof(sc));
+		}
+	} else if (from) {
+		n = pjsip_uri_print(PJSIP_URI_IN_FROMTO_HDR, pjsip_uri_get_uri(from->uri), sc, sizeof(sc) - 1);
+		sc[n > 0 ? n : 0] = '\0';
+	}
+	sms_rp_number(rp.oa, rp.oa_len, scnum, sizeof(scnum));
+	if (!*sc) {
+		LOG(LOG_WARNING, l, "SMS: no SMS centre address to report to");
+		return;
+	}
+	if (!l->sms_recv) {
+		/* the network should not (no +g.3gpp.smsip): refused as "memory
+		 * full", the SC keeps it and tries again, also over the modem */
+		LOG(LOG_WARNING, l, "SMS: one came though sms_receive = no: refused (RP-ERROR 22)");
+		n = sms_rp_error_mo(rp.mr, RP_CAUSE_MEMORY_EXCEEDED, rep);
+		sms_report(l, sc, &rdata->msg_info.cid->id, rep, n);
+		return;
+	}
+	if (sms_decode_deliver(rp.ud, rp.ud_len, &d)) {
+		LOG(LOG_WARNING, l, "SMS: no SMS-DELIVER in the RP-DATA: refused");
+		n = sms_rp_error_mo(rp.mr, RP_CAUSE_PROTOCOL_ERROR, rep);
+		sms_report(l, sc, &rdata->msg_info.cid->id, rep, n);
+		return;
+	}
+	ok = 1;
+	ast_copy_string(ts, d.timestamp, sizeof(ts));
+	sms_cat_flush(l);
+	if (d.total > SMS_MAX_PARTS) {
+		/* more parts than kept: each on its own, numbered */
+		char *t = ast_alloca(strlen(d.text) + 32);
+
+		sprintf(t, "(%d/%d) %s", d.part, d.total, d.text);
+		ok = !sms_to_dialplan(l, d.sender, t, ts, scnum);
+	} else if (d.total) {
+		struct sms_cat *ev = NULL;
+
+		ast_mutex_lock(&l->lock);
+		whole = sms_cat_add(l, &d, ts, sizeof(ts), &ev);
+		ast_mutex_unlock(&l->lock);
+		LOG(LOG_NOTICE, l, "SMS: part %d of %d from %s", d.part, d.total, d.sender);
+		if (ev) {
+			char es[48], ets[32], *et;
+
+			ast_copy_string(es, ev->sender, sizeof(es));
+			ast_copy_string(ets, ev->timestamp, sizeof(ets));
+			LOG(LOG_WARNING, l, "SMS from %s: incomplete, into the dialplan as it is (no room)", es);
+			if ((et = sms_cat_text(ev))) {
+				sms_to_dialplan(l, es, et, ets, scnum);
+				ast_free(et);
+			}
+		}
+		if (whole) {
+			ok = !sms_to_dialplan(l, d.sender, whole, ts, scnum);
+			ast_free(whole);
+		}
+	} else {
+		ok = !sms_to_dialplan(l, d.sender, d.text, ts, scnum);
+	}
+	if (ok && (!d.total || whole))
+		LOG(LOG_NOTICE, l, "SMS received from %s", d.sender);
+	if (!ok)
+		LOG(LOG_WARNING, l, "SMS from %s: not into the dialplan (no context?): refused", d.sender);
+	n = ok ? sms_rp_ack_mo(rp.mr, rep) : sms_rp_error_mo(rp.mr, RP_CAUSE_MEMORY_EXCEEDED, rep);
+	sms_report(l, sc, &rdata->msg_info.cid->id, rep, n);
+}
+
+/* the MESSAGE is an SMS (its Content-Type) */
+static int is_sms(pjsip_rx_data *rdata)
+{
+	pjsip_msg_body *b = rdata->msg_info.msg->body;
+
+	return b && !pj_stricmp2(&b->content_type.type, "application")
+		&& !pj_stricmp2(&b->content_type.subtype, "vnd.3gpp.sms");
+}
+
+
 static pj_bool_t ims_on_rx_response(pjsip_rx_data *rdata)
 {
 	int i;
 
+	struct ims_line *tl;
+	int which, vf;
+
 	if (!rdata->msg_info.cid || !rdata->msg_info.via)
 		return PJ_FALSE;
 	ast_rwlock_rdlock(&lines_lock);
+	if ((tl = line_by_transport(rdata->tp_info.transport, &which)) && tl->video_opt
+	    && (vf = video_rx(rdata->tp_info.pool, rdata->msg_info.msg)) >= 0)
+		vpeer_set(&rdata->msg_info.cid->id, vf);
 	for (i = 0; i < nlines; i++) {
 		struct ims_line *l = lines[i];
 		int ours;
@@ -1727,6 +3021,11 @@ static pj_bool_t ims_on_rx_response(pjsip_rx_data *rdata)
 			ast_mutex_unlock(&l->lock);
 			ast_rwlock_unlock(&lines_lock);
 			return PJ_TRUE;        /* ours, retransmissions included */
+		}
+		if (sms_tx_response(l, rdata)) {
+			ast_mutex_unlock(&l->lock);
+			ast_rwlock_unlock(&lines_lock);
+			return PJ_TRUE;
 		}
 		ast_mutex_unlock(&l->lock);
 	}
@@ -1912,8 +3211,21 @@ static pj_bool_t ims_on_rx_request(pjsip_rx_data *rdata)
 			rdata->msg_info.via->rport_param = rdata->pkt_info.src_port;
 		}
 	}
+	if (l->video_opt) {
+		int vf = video_rx(rdata->tp_info.pool, rdata->msg_info.msg);
+
+		if (vf >= 0 && rdata->msg_info.cid)
+			vpeer_set(&rdata->msg_info.cid->id, vf);
+	}
 	if (m->id == PJSIP_OPTIONS_METHOD) {
 		respond = 1;
+	} else if (!pj_stricmp2(&m->name, "MESSAGE") && rdata->msg_info.cid && is_sms(rdata)) {
+		/* answered first: a slow dialplan must not make the P-CSCF
+		 * retransmit; sms_rx tells the SC the outcome itself */
+		pjsip_endpt_respond_stateless(ast_sip_get_pjsip_endpoint(), rdata, 200, NULL, NULL, NULL);
+		sms_rx(l, rdata);
+		ast_rwlock_unlock(&lines_lock);
+		return PJ_TRUE;
 	} else if (!pj_stricmp2(&m->name, "NOTIFY") && rdata->msg_info.cid) {
 		ast_mutex_lock(&l->lock);
 		notify = *l->sub_call_id && !pj_strcmp2(&rdata->msg_info.cid->id, l->sub_call_id);
@@ -2291,6 +3603,134 @@ static int pre_ring_task(void *data)
 	return 0;
 }
 
+/* what our video did in a call (the peer's profile is in vpeer) */
+static const struct ast_datastore_info vid_info = {
+	.type = "ims_vid",
+	.destroy = ast_free_ptr,
+};
+
+struct vid_state {
+	int offered;                  /* our last INVITE/UPDATE had video with a port */
+	int ever;                     /* video with a port went out in this call */
+};
+
+static struct vid_state *vid_get(struct ast_sip_session *session, int create)
+{
+	struct ast_datastore *ds = ast_sip_session_get_datastore(session, "ims_vid");
+	struct vid_state *v;
+
+	if (!ds && create && (ds = ast_sip_session_alloc_datastore(&vid_info, "ims_vid"))) {
+		if ((ds->data = ast_calloc(1, sizeof(struct vid_state))))
+			ast_sip_session_add_datastore(session, ds);
+	}
+	v = ds ? ds->data : NULL;
+	ao2_cleanup(ds);              /* the session holds it */
+	return v;
+}
+
+static const pj_str_t *session_cid(struct ast_sip_session *session)
+{
+	return session->inv_session && session->inv_session->dlg && session->inv_session->dlg->call_id
+		? &session->inv_session->dlg->call_id->id : NULL;
+}
+
+/* a 488 to an INVITE that offered video: the network takes no video from
+ * this line (Telekom DE, 2026-12-20); its later calls offer none
+ * (session_create_check), re-offers carry it refused */
+/* the digits of a URI's user part (sip:/tel:), for matching a number */
+static void uri_digits(pjsip_uri *uri, char *out, size_t len)
+{
+	char buf[256], *p;
+	size_t n = 0;
+	int k;
+
+	*out = '\0';
+	if (!uri || len < 2)
+		return;
+	k = pjsip_uri_print(PJSIP_URI_IN_REQ_URI, pjsip_uri_get_uri(uri), buf, sizeof(buf) - 1);
+	if (k <= 0)
+		return;
+	buf[k] = '\0';
+	p = strchr(buf, ':');
+	for (p = p ? p + 1 : buf; *p && *p != '@' && *p != ';' && n + 1 < len; p++)
+		if (isdigit((unsigned char)*p))
+			out[n++] = *p;
+	out[n] = '\0';
+}
+
+/* the same number: the shorter's digits end the longer (+49... and 0...),
+ * at least six of them */
+static int digits_match(const char *a, const char *b)
+{
+	size_t la = strlen(a), lb = strlen(b), m = la < lb ? la : lb;
+
+	return m >= 6 && !strcmp(a + la - m, b + lb - m);
+}
+
+static void str_digits(const char *in, char *out, size_t len)
+{
+	size_t n = 0;
+
+	for (; in && *in && n + 1 < len; in++)
+		if (isdigit((unsigned char)*in))
+			out[n++] = *in;
+	out[n] = '\0';
+}
+
+static void video_db_put(struct ims_line *l)
+{
+	if (*l->imsi)
+		ast_db_put(VIDEO_DB, l->imsi, "refused");
+}
+
+/* the final answers to our initial INVITEs, for the video learning
+ * (v488_to); re-INVITEs (a confirmed call) are not counted */
+static void session_incoming_response(struct ast_sip_session *session, pjsip_rx_data *rdata)
+{
+	pjsip_msg *msg = rdata->msg_info.msg;
+	pjsip_cseq_hdr *cs = rdata->msg_info.cseq;
+	int code = msg->line.status.code;
+	struct vid_state *v;
+	struct ims_line *l;
+	char to[32];
+	int offered;
+
+	if ((code != PJSIP_SC_NOT_ACCEPTABLE_HERE && code / 100 != 2) || !cs || cs->method.id != PJSIP_INVITE_METHOD
+	    || !session->inv_session || session->inv_session->state == PJSIP_INV_STATE_CONFIRMED
+	    || !rdata->msg_info.to)
+		return;
+	v = vid_get(session, 0);
+	offered = v && v->offered;
+	uri_digits(rdata->msg_info.to->uri, to, sizeof(to));
+	ast_rwlock_rdlock(&lines_lock);
+	l = line_by_endpoint(ast_sorcery_object_get_id(session->endpoint));
+	if (l) {
+		ast_mutex_lock(&l->lock);
+		if (offered && code / 100 == 2) {
+			l->v488_to[0] = l->v488_ok[0] = '\0';   /* the network takes video */
+		} else if (offered && !l->video_refused) {
+			if (*to) {
+				ast_copy_string(l->v488_to, to, sizeof(l->v488_to));
+				LOG(LOG_NOTICE, l, "488 to a video offer: the next call to that number goes without video");
+			}
+		} else if (!offered && *l->v488_to && digits_match(to, l->v488_to)) {
+			/* one number may be a callee's phone that takes no video;
+			 * a second number so is the network */
+			if (code / 100 == 2 && !l->video_refused && *l->v488_ok && !digits_match(l->v488_ok, to)) {
+				l->video_refused = 1;
+				video_db_put(l);
+				LOG(LOG_NOTICE, l, "calls to two numbers refused with video (488) were answered without: "
+					"offering no video with this SIM from now on (AstDB %s; video = no keeps it so)", VIDEO_DB);
+			} else if (code / 100 == 2 && !l->video_refused) {
+				ast_copy_string(l->v488_ok, to, sizeof(l->v488_ok));
+			}
+			l->v488_to[0] = '\0';         /* answered, or the callee's 488 */
+		}
+		ast_mutex_unlock(&l->lock);
+	}
+	ast_rwlock_unlock(&lines_lock);
+}
+
 /* requests to a session: an initial INVITE with preconditions gets its
  * state; an UPDATE may bring the news that the peer's segment is up */
 static int session_incoming(struct ast_sip_session *session, pjsip_rx_data *rdata)
@@ -2496,6 +3936,7 @@ static void session_destroy(struct ast_sip_session *session)
 	uintptr_t d;
 	int slot;
 
+	vpeer_get(session_cid(session), 1);
 	if (!ds)
 		return;
 	d = (uintptr_t)ds->data;
@@ -2510,6 +3951,19 @@ static void session_destroy(struct ast_sip_session *session)
 	if (l && slot <= 1 && (l->sa[slot].gen & 0xffffff) == (d >> 2))
 		ast_atomic_fetchadd_int(&l->sa[slot].sessions, -1);
 	ast_rwlock_unlock(&lines_lock);
+}
+
+/* the number had a 488 to our video offer: this call goes without */
+static int video_probe(struct ims_line *l, const char *request_user)
+{
+	char d[32];
+	int r;
+
+	str_digits(request_user, d, sizeof(d));
+	ast_mutex_lock(&l->lock);
+	r = (*l->v488_to && digits_match(d, l->v488_to)) || (*l->v488_ok && digits_match(d, l->v488_ok));
+	ast_mutex_unlock(&l->lock);
+	return r;
 }
 
 static int session_create_check(struct ast_sip_endpoint *endpoint, struct ast_sip_contact *contact,
@@ -2528,6 +3982,17 @@ static int session_create_check(struct ast_sip_endpoint *endpoint, struct ast_si
 			ast_log(LOG_WARNING, "[%s] emergency number %s: not supported over this line\n",
 				l->name, request_user);
 			refuse = 1;
+		} else if (req_topology && (!l->video_opt || l->video_refused || video_probe(l, request_user))) {
+			/* no video stream in our offer at all: Telekom DE refuses an
+			 * INVITE with any m=video, one with port 0 too (488). The
+			 * topology is the caller's copy: app_dial clones it, the only
+			 * caller of ast_request_with_stream_topology in Asterisk 22;
+			 * ast_request makes one from the formats. */
+			int i;
+
+			for (i = ast_stream_topology_get_count(req_topology) - 1; i >= 0; i--)
+				if (ast_stream_get_type(ast_stream_topology_get_stream(req_topology, i)) == AST_MEDIA_TYPE_VIDEO)
+					ast_stream_topology_del_stream(req_topology, i);
 		}
 	}
 	ast_rwlock_unlock(&lines_lock);
@@ -2759,6 +4224,85 @@ static void sdp_audio(pj_pool_t *pool, pjmedia_sdp_media *m, int ipv6, struct as
 	}
 }
 
+static void add_attr_v(pj_pool_t *pool, pjmedia_sdp_media *m, const char *name, const char *value)
+{
+	pj_str_t v = pj_str((char *)value);
+
+	if (!pjmedia_sdp_media_find_attr2(m, name, &v) && m->attr_count < PJMEDIA_MAX_SDP_ATTR)
+		m->attr[m->attr_count++] = pjmedia_sdp_attr_create(pool, name, &v);
+}
+
+/* video: the profile the peer's video used (ours when it sent none: RTP/AVPF
+ * unless video_avpf = no), with the feedback IR.94 2.4.3 asks for (NACK,
+ * PLI, FIR; Asterisk sends FIR and turns PLI/FIR into a video update);
+ * b=AS from video_as where Asterisk left it out */
+static int sdp_video(pj_pool_t *pool, pjmedia_sdp_media *m, struct ims_line *l, int peer, int offer, int ever)
+{
+	unsigned k;
+
+	if (pj_stricmp2(&m->desc.media, "video"))
+		return 0;
+	if (!m->desc.port) {
+		/* declined: in the offer's profile (RFC 3264 6), the network's
+		 * RTP/AVPF that reached Asterisk as RTP/AVP */
+		if (!offer && peer == 1)
+			m->desc.transport = pj_str("RTP/AVPF");
+		return 0;
+	}
+	if (offer && !ever && (l->video_refused || !l->video_opt)) {
+		m->desc.port = 0;     /* refused in our own offer (RFC 3264 5.1) */
+		return 0;
+	}
+	if (!l->video_opt)
+		return 1;
+	/* H.264 payload types without an fmtp get video_fmtp */
+	for (k = 0; *l->video_fmtp && k < m->attr_count; k++) {
+		pjmedia_sdp_attr *a = m->attr[k];
+		char pt[8], v[200];
+		int n;
+
+		if (pj_stricmp2(&a->name, "rtpmap") || a->value.slen < 7)
+			continue;
+		n = snprintf(v, sizeof(v), "%.*s", (int)a->value.slen, a->value.ptr);
+		if (n <= 0 || !strcasestr(v, " H264/"))
+			continue;
+		snprintf(pt, sizeof(pt), "%.*s", (int)(strchr(v, ' ') - v), v);
+		{
+			unsigned j;
+			int has = 0;
+
+			for (j = 0; j < m->attr_count; j++)
+				if (!pj_stricmp2(&m->attr[j]->name, "fmtp") && m->attr[j]->value.slen > (pj_ssize_t)strlen(pt)
+				    && !strncmp(m->attr[j]->value.ptr, pt, strlen(pt)) && m->attr[j]->value.ptr[strlen(pt)] == ' ')
+					has = 1;
+			if (!has && m->attr_count < PJMEDIA_MAX_SDP_ATTR) {
+				pj_str_t fv;
+
+				snprintf(v, sizeof(v), "%s %s", pt, l->video_fmtp);
+				pj_strdup2(pool, &fv, v);
+				m->attr[m->attr_count++] = pjmedia_sdp_attr_create(pool, "fmtp", &fv);
+			}
+		}
+	}
+	if (peer < 0 ? l->video_avpf : peer) {
+		m->desc.transport = pj_str("RTP/AVPF");
+		add_attr_v(pool, m, "rtcp-fb", "* nack");
+		add_attr_v(pool, m, "rtcp-fb", "* nack pli");
+		add_attr_v(pool, m, "rtcp-fb", "* ccm fir");
+	}
+	for (k = 0; k < m->bandw_count; k++)
+		if (!pj_stricmp2(&m->bandw[k]->modifier, "AS"))
+			return 1;
+	if (m->bandw_count < PJMEDIA_MAX_SDP_BANDW) {
+		pjmedia_sdp_bandw *bw = PJ_POOL_ZALLOC_T(pool, pjmedia_sdp_bandw);
+
+		bw->modifier = pj_str("AS");
+		bw->value = l->video_as;
+		m->bandw[m->bandw_count++] = bw;
+	}
+	return 1;
+}
+
 /* the RTP payload mapping of the stream behind SDP section i */
 static struct ast_rtp_codecs *stream_codecs(struct ast_sip_session_media_state *st, unsigned i)
 {
@@ -2770,16 +4314,22 @@ static struct ast_rtp_codecs *stream_codecs(struct ast_sip_session_media_state *
 	return sm && sm->rtp ? ast_rtp_instance_get_codecs(sm->rtp) : NULL;
 }
 
-static void sdp_rewrite(struct ims_line *l, pjsip_tx_data *tdata, struct ast_sip_session_media_state *st)
+/* returns 1: a video stream with a port went out, | 2: in an offer of
+ * ours (INVITE, UPDATE) */
+static int sdp_rewrite(struct ims_line *l, pjsip_tx_data *tdata, struct ast_sip_session_media_state *st,
+	int vpeer, int ever)
 {
 	pjsip_msg_body *b = tdata->msg->body;
 	pjmedia_sdp_session *sdp;
 	pj_str_t addr, type;
 	unsigned i;
 
+	pjsip_method *mt = tdata->msg->type == PJSIP_REQUEST_MSG ? &tdata->msg->line.req.method : NULL;
+	int offer = mt && (mt->id == PJSIP_INVITE_METHOD || !pj_stricmp2(&mt->name, "UPDATE")), video = 0;
+
 	if (!b || pj_stricmp2(&b->content_type.type, "application")
 	    || pj_stricmp2(&b->content_type.subtype, "sdp") || !b->data)
-		return;
+		return 0;
 	sdp = b->data;
 	pj_strdup2(tdata->pool, &addr, l->inner);
 	type = pj_str(l->af == AF_INET6 ? "IP6" : "IP4");
@@ -2795,7 +4345,9 @@ static void sdp_rewrite(struct ims_line *l, pjsip_tx_data *tdata, struct ast_sip
 			sdp->media[i]->conn->addr_type = type;
 		}
 		sdp_audio(tdata->pool, sdp->media[i], l->af == AF_INET6, stream_codecs(st, i));
+		video |= sdp_video(tdata->pool, sdp->media[i], l, vpeer, offer, ever);
 	}
+	return video | (offer ? 2 : 0);
 }
 
 static void session_outgoing(struct ast_sip_session *session, pjsip_tx_data *tdata)
@@ -2834,8 +4386,19 @@ static void session_outgoing(struct ast_sip_session *session, pjsip_tx_data *tda
 	if (l && l->cur >= 0 && tdata->msg->body) {
 		swap_rtp(l, session->pending_media_state);
 		swap_rtp(l, session->active_media_state);
-		sdp_rewrite(l, tdata, session->pending_media_state && AST_VECTOR_SIZE(&session->pending_media_state->sessions)
-			? session->pending_media_state : session->active_media_state);
+		struct vid_state *v = vid_get(session, 0);
+		int r = sdp_rewrite(l, tdata, session->pending_media_state && AST_VECTOR_SIZE(&session->pending_media_state->sessions)
+			? session->pending_media_state : session->active_media_state,
+			vpeer_get(session_cid(session), 0), v && v->ever);
+
+		if ((r & 1) || (v && (r & 2))) {
+			if ((v = vid_get(session, 1))) {
+				if (r & 2)
+					v->offered = r & 1;
+				if (r & 1)
+					v->ever = 1;
+			}
+		}
 	}
 	ast_rwlock_unlock(&lines_lock);
 }
@@ -2847,6 +4410,7 @@ static struct ast_sip_session_supplement ims_supplement = {
 	.outgoing_request = session_outgoing,
 	.outgoing_response = session_outgoing,
 	.incoming_request = session_incoming,
+	.incoming_response = session_incoming_response,
 	.session_create = session_create_check,
 };
 
@@ -2924,13 +4488,66 @@ static char *cli_config(struct ast_cli_entry *e, int cmd, struct ast_cli_args *a
 			l->port_uc[0], l->port_uc[1], l->port_us, *l->imsi ? "" : ", no card yet: SIM sections not applied");
 		for (o = 0; o < O_COUNT; o++)
 			ast_cli(a->fd, "  %-14s %-32s %s\n", OPTS[o].name, l->opt[o], l->origin[o]);
+		if (l->video_refused)
+			ast_cli(a->fd, "  %-14s %-32s %s\n", "", "video offers refused",
+				"learned (488); forget: database deltree " VIDEO_DB ", module reload");
 		ast_mutex_unlock(&l->lock);
 	}
 	ast_rwlock_unlock(&lines_lock);
 	return CLI_SUCCESS;
 }
 
+static char *cli_sms(struct ast_cli_entry *e, int cmd, struct ast_cli_args *a)
+{
+	struct ims_line *l = NULL;
+	struct ast_str *text;
+	char why[200];
+	int i;
+
+	switch (cmd) {
+	case CLI_INIT:
+		e->command = "ims send sms";
+		e->usage = "Usage: ims send sms <line> <number> <text>\n"
+			"       Sends an SMS from the line (sms_send) and waits for the SMS\n"
+			"       centre's answer. In the dialplan: MessageSend(ims:<number>@<line>).\n";
+		return NULL;
+	case CLI_GENERATE:
+		return complete_line(a->word, a->pos, 3);
+	}
+	if (a->argc < 6)
+		return CLI_SHOWUSAGE;
+	ast_rwlock_rdlock(&lines_lock);
+	for (i = 0; i < nlines && !l; i++)
+		if (!strcasecmp(a->argv[3], lines[i]->name))
+			l = lines[i];
+	if (l)
+		ast_atomic_fetchadd_int(&sms_jobs, 1);
+	ast_rwlock_unlock(&lines_lock);
+	if (l && sms_stopping) {
+		ast_atomic_fetchadd_int(&sms_jobs, -1);
+		l = NULL;
+	}
+	if (!l) {
+		ast_cli(a->fd, "No IMS line %s\n", a->argv[3]);
+		return CLI_FAILURE;
+	}
+	if (!(text = ast_str_create(256))) {
+		ast_atomic_fetchadd_int(&sms_jobs, -1);
+		return CLI_FAILURE;
+	}
+	for (i = 5; i < a->argc; i++)
+		ast_str_append(&text, 0, "%s%s", i > 5 ? " " : "", a->argv[i]);
+	if (sms_send_text(l, a->argv[4], ast_str_buffer(text), why, sizeof(why)))
+		ast_cli(a->fd, "Not sent: %s\n", why);
+	else
+		ast_cli(a->fd, "Sent; the SMS centre took it.\n");
+	ast_free(text);
+	ast_atomic_fetchadd_int(&sms_jobs, -1);
+	return CLI_SUCCESS;
+}
+
 static struct ast_cli_entry cli[] = {
+	AST_CLI_DEFINE(cli_sms, "Send an SMS from an IMS line"),
 	AST_CLI_DEFINE(cli_show, "Show the IMS lines"),
 	AST_CLI_DEFINE(cli_config, "Show the IMS lines' carrier options and their layers"),
 };
@@ -3110,6 +4727,8 @@ static void free_lines(void)
 		struct ims_line *l = lines[--nlines];
 
 		lines[nlines] = NULL;
+		for (int c = 0; c < SMS_MAX_CAT; c++)
+			ast_free(l->sms_cat[c]);
 		ast_variables_destroy(l->vars);
 		ast_mutex_destroy(&l->lock);
 		ast_cond_destroy(&l->cond);
@@ -3122,11 +4741,80 @@ static void free_lines(void)
 	ast_rwlock_unlock(&lines_lock);
 }
 
+static void start_lines(void)
+{
+	int i;
+
+	for (i = 0; i < nlines; i++) {
+		ast_mutex_lock(&lines[i]->lock);
+		lines[i]->stop = 0;
+		ast_mutex_unlock(&lines[i]->lock);
+		if (ast_pthread_create_background(&lines[i]->thread, NULL, line_thread, lines[i])) {
+			ast_log(LOG_ERROR, "[%s] could not start the line's thread\n", lines[i]->name);
+			lines[i]->thread = AST_PTHREADT_NULL;
+		}
+	}
+}
+
 static int unload_module(void)
 {
+	int k;
+
+	sms_stopping = 1;
+	ast_msg_tech_unregister(&sms_msg_tech);
 	ast_manager_unregister("IMSShowLines");
 	ast_cli_unregister_multiple(cli, ARRAY_LEN(cli));
 	stop_lines();
+	/* SMS sends and reports end at once with the lines stopped */
+	for (k = 0; k < 100 && ast_atomic_fetchadd_int(&sms_jobs, 0); k++)
+		usleep(100000);
+	{
+		int i, j;
+
+		/* no listener of ours may outlive the module (Asterisk's filter
+		 * reads them for every message on their connections), nor a task
+		 * of ours run in unloaded code: the connections closed, swept
+		 * again while they go; if any stays, the unload is refused */
+		for (i = 0; i < nlines; i++)
+			if (lines[i]->tcp)
+				tcp_retire(lines[i]->tcp);
+		for (i = 0; i < 50 && (tcp_facts_left() || ast_atomic_fetchadd_int(&tcp_tasks, 0)); i++) {
+			if (i % 5 == 4)
+				for (j = 0; j < MAX_TCP_FACTS; j++) {
+					pjsip_tpfactory *f;
+
+					ast_mutex_lock(&tcp_lock);
+					f = tcp_facts[j].f;
+					ast_mutex_unlock(&tcp_lock);
+					if (f)
+						ast_sip_push_task_wait_servant(NULL, tcp_close_conns_task, f);
+				}
+			usleep(100000);
+		}
+		if ((tcp_facts_left() || ast_atomic_fetchadd_int(&tcp_tasks, 0) || ast_atomic_fetchadd_int(&sms_jobs, 0))
+		    && !ast_shutting_down()) {
+			/* at shutdown the loader goes on regardless: no restart */
+			ast_log(LOG_WARNING, "IMS TCP connections or SMS still busy: unload refused, the lines start again\n");
+			sms_stopping = 0;
+			ast_mutex_lock(&tcp_lock);
+			for (i = 0; i < nlines; i++) {
+				struct tcp_fact *t = tcp_fact_find(lines[i]->tcp);
+
+				if (t)
+					t->down = 0;     /* the line's own again */
+				else
+					lines[i]->tcp = NULL;
+			}
+			ast_mutex_unlock(&tcp_lock);
+			ast_cli_register_multiple(cli, ARRAY_LEN(cli));
+			ast_manager_register("IMSShowLines", EVENT_FLAG_SYSTEM | EVENT_FLAG_REPORTING, ami_show,
+				"Show the IMS lines");
+			ast_msg_tech_register(&sms_msg_tech);
+			start_lines();
+			return -1;
+		}
+	}
+	ast_sip_transport_state_unregister(&tcp_state);
 	ast_sip_session_unregister_supplement(&ims_supplement);
 	ast_sip_unregister_endpoint_identifier(&ims_identifier);
 	ast_sip_unregister_service(&ims_copy_module);
@@ -3138,8 +4826,6 @@ static int unload_module(void)
 
 static int load_module(void)
 {
-	int i;
-
 	ast_rwlock_init(&lines_lock);
 	if (load_config()) {
 		ast_rwlock_destroy(&lines_lock);
@@ -3152,16 +4838,14 @@ static int load_module(void)
 		ast_rwlock_destroy(&lines_lock);
 		return AST_MODULE_LOAD_DECLINE;
 	}
+	ast_sip_transport_state_register(&tcp_state);
 	ast_sip_register_endpoint_identifier(&ims_identifier);
 	ast_sip_session_register_supplement(&ims_supplement);
 	ast_cli_register_multiple(cli, ARRAY_LEN(cli));
 	ast_manager_register("IMSShowLines", EVENT_FLAG_SYSTEM | EVENT_FLAG_REPORTING, ami_show,
 		"Show the IMS lines");
-	for (i = 0; i < nlines; i++)
-		if (ast_pthread_create_background(&lines[i]->thread, NULL, line_thread, lines[i])) {
-			ast_log(LOG_ERROR, "[%s] could not start the line's thread\n", lines[i]->name);
-			lines[i]->thread = AST_PTHREADT_NULL;
-		}
+	ast_msg_tech_register(&sms_msg_tech);
+	start_lines();
 	return AST_MODULE_LOAD_SUCCESS;
 }
 

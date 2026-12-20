@@ -42,6 +42,7 @@ Package: ims-netd
 Architecture: linux-any
 Depends: ${shlibs:Depends},
          ${misc:Depends},
+         adduser,
          charon-systemd,
          libstrongswan-extra-plugins,
          strongswan-ims-plugins (= ${binary:Version})
@@ -61,7 +62,8 @@ Description: IMS over VoWiFi for Asterisk: the network helper
 Package: asterisk-ims
 Architecture: linux-any
 Depends: ${shlibs:Depends}, ${misc:Depends}, ${ast:Depends}
-Recommends: ims-netd
+Recommends: ims-netd (>= 0.4.0)
+Breaks: ims-netd (<< 0.4.0)
 Description: IMS over VoWiFi for Asterisk: the PJSIP module
  res_pjsip_ims makes the number of a SIM an Asterisk line: it registers
  with the operator's IMS (IMS-AKA, sec-agree) through the tunnel ims-netd

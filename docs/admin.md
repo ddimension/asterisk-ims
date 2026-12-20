@@ -95,12 +95,17 @@ section 1 is not needed and the line owns the card.
        openssl s_client -connect 192.0.2.1:443 </dev/null 2>/dev/null |
          openssl x509 -noout -fingerprint -sha256
 
-3. The password, readable by root only:
+3. The password, readable by ims-netd's own user only (the package
+   makes the system user `ims-netd`; the service runs as it, with only
+   the capabilities CAP_NET_ADMIN, CAP_SYS_ADMIN and CAP_CHOWN):
 
-       install -d -m 700 /etc/ims-netd/credentials
+       install -d -o ims-netd -g ims-netd -m 700 /etc/ims-netd/credentials
        (umask 077; cat > /etc/ims-netd/credentials/line0)   # type it, then Ctrl-D
+       chown ims-netd:ims-netd /etc/ims-netd/credentials/line0
 
-   ims-netd refuses a password file others may read. As an alternative,
+   ims-netd refuses a password file others may read or another user
+   owns (root's files of 0.3.x became ims-netd's at the upgrade to
+   0.4.0). As an alternative,
    a systemd credential: `LoadCredential=` in a drop-in for
    `ims-netd.service` and `password_credential =` in the line.
 
@@ -141,7 +146,16 @@ section 1 is not needed and the line owns the card.
 
    so that Asterisk may use the control socket (`/run/ims-netd/ctl`
    becomes 0660 for the group). `aka`, which hands out CK and IK, stays
-   with root (charon).
+   with ims-netd itself and root (charon's ext-aka).
+
+   What ims-netd needs from the host as its own user, set up by the
+   package: `/run/netns` writable through an ACL
+   (`/usr/lib/tmpfiles.d/ims-netd.conf`), charon's vici socket
+   `/run/charon.vici` in the group `ims-netd` (set at each start of
+   `strongswan.service` by a drop-in, and by `ims-netd.service`), and the
+   P-CSCF files of the ims-pcscf plugin in that group too. A card reader
+   on the host (rsim-card) needs the device's group: a drop-in with
+   `SupplementaryGroups=dialout` for `ims-netd.service`.
 
 5. Check the setup:
 
@@ -228,6 +242,61 @@ section 1 is not needed and the line owns the card.
 
        ; outgoing: national (0...), international (00..., +...) alike
        exten => _0X.,1,Dial(PJSIP/${EXTEN}@ims-line0,120)
+
+   Video calls (GSMA IR.94, H.264) need `h264` in the `allow =` of the
+   line's endpoint and of the other side's (Asterisk passes video
+   through, it does not transcode it), and phones that send video. With
+   that the line registers with `;video` and takes and makes video calls:
+   the network's video in RTP/AVPF reaches Asterisk as RTP/AVP (the
+   endpoint keeps `use_avpf = no`, the voice is RTP/AVP), our video goes
+   out in the profile the network used, RTP/AVPF with NACK/PLI/FIR
+   feedback when it is ours to choose, with b=AS (`video_as`) and an
+   H.264 fmtp (`video_fmtp`). `video = no` turns it off for a line or a
+   SIM. Telekom DE refuses any INVITE with a video stream, even one with
+   port 0 (488, 2026-12-20): its SIMs default to `video = no`. Another
+   network that does so is learned: after a 488 to a video offer the
+   next call to the same number goes without video, and when that is
+   answered, that number gets no video offers any more; when it
+   happens with a second number, the SIM offers no video from then on
+   (one number alone may be a callee's phone). That is kept per IMSI in
+   AstDB, across restarts, and
+   `ims show config` says so; `database deltree ims/video_refused` and a
+   module reload forget it. Vodafone DE
+   takes the video offer; between Vodafone DE and Telekom DE the video
+   is refused (port 0), the call stays a voice call.
+   The endpoint is shared by the lines through the template: put `h264`
+   into the line's own endpoint section to have video on one line only.
+   Keep it out of the endpoint of a line with `video = no`: its calls
+   start without video, but a bridged phone that adds video later makes
+   Asterisk re-offer it (with port 0 there), and Telekom DE refuses that
+   re-INVITE too. A `;` in `video_fmtp` is written `\;` (Asterisk's
+   comment character).
+
+   SMS over IP (TS 24.341). Sending is on (`sms_send = yes`): in the
+   dialplan
+
+       same => n,Set(MESSAGE(body)=Hello)
+       same => n,MessageSend(ims:+4917...@line0)
+
+   (`ims:<number>@<line or endpoint>`; `ims:<number>` takes the first
+   registered line), and `ims send sms line0 <number> <text>` on the
+   CLI. Text is sent in GSM 7-bit, or UCS-2 when it needs to be, in up
+   to 16 parts. The SMS centre is `smsc` (known for Telekom, Vodafone
+   and O2 DE; else set it), `sms_psi` a Request-URI instead of
+   `tel:<smsc>` where the operator wants one. Receiving is off
+   (`sms_receive = no`): the line does not register `+g.3gpp.smsip`, and
+   the network keeps delivering SMS to the modem, where wwand has them
+   as before. With `sms_receive = yes` they come to Asterisk instead:
+   into the endpoint's `message_context` (else its `context`), EXTEN
+   the line's `exten` (else its number), `MESSAGE(from)` the sender,
+   variables `IMS_LINE`, `SMS_TIMESTAMP`, `SMS_CENTRE`; a concatenated
+   SMS once all parts are in (after 10 minutes as it is). Only then is
+   the SMS centre's answer to a sent SMS known: the network sends it
+   only to a contact with `+g.3gpp.smsip`, so with `sms_receive = no`
+   `MessageSend` reports success when the network took the SMS (202),
+   even when the SMS centre refuses it afterwards (a SIM barred from
+   SMS: RP-ERROR cause 10, seen with a Telekom DE SIM). Vodafone DE:
+   both ways, 2026-12-20.
 
    Emergency numbers are refused: this line cannot make emergency calls
    (no emergency registration, TS 24.229 5.1.6).

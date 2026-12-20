@@ -4,6 +4,25 @@
 # binary (debian/rules: --no-stop-on-upgrade, so it is stopped only here).
 set -e
 
+# its own user (ims-netd.service: User=), before the tmpfiles ACL and the
+# restart below; up to 0.3.x it ran as root
+if [ "$1" = configure ]; then
+	if ! getent passwd ims-netd >/dev/null; then
+		adduser --system --group --no-create-home --home /nonexistent \
+			--gecos "asterisk-ims network helper" ims-netd >/dev/null
+	fi
+	# password files are read only when ims-netd's own and 0600 (conf.c):
+	# those root had (up to 0.3.x) become its
+	if [ -d /etc/ims-netd/credentials ]; then
+		chown ims-netd:ims-netd /etc/ims-netd/credentials
+		chmod 0700 /etc/ims-netd/credentials
+		find /etc/ims-netd/credentials -maxdepth 1 -type f -user root \
+			-exec chown ims-netd:ims-netd {} + -exec chmod 0600 {} +
+	fi
+	# charon's vici socket in the group (charon running already)
+	/usr/lib/ims-netd/vici-group || true
+fi
+
 #DEBHELPER#
 
 # the example becomes the configuration only where there is none: it is
@@ -11,6 +30,12 @@ set -e
 if [ "$1" = configure ] && [ ! -e /etc/ims-netd/ims-netd.conf ]; then
 	install -d -m 0755 /etc/ims-netd
 	install -m 0644 /usr/share/ims-netd/ims-netd.conf /etc/ims-netd/ims-netd.conf
+fi
+
+if [ "$1" = configure ] && [ -d /run/systemd/system ]; then
+	# the unit and the drop-in for strongswan.service (dh_installsystemd
+	# with --no-start reloads nothing)
+	systemctl --system daemon-reload >/dev/null || true
 fi
 
 if [ "$1" = configure ] && [ -n "$2" ] && [ -d /run/systemd/system ]; then

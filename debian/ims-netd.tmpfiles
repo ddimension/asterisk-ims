@@ -1,0 +1,5 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# ims-netd runs as its own user and keeps the lines' netns in /run/netns,
+# where `ip netns` finds them: that directory writable for it.
+d /run/netns - root root -
+a+ /run/netns - - - - u:ims-netd:rwx

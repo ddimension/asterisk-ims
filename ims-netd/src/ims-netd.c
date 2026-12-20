@@ -531,7 +531,7 @@ static int do_sa_clear(char *args, char *out, size_t len)
 static int do_socket(char *args, char *out, size_t len, int *fd)
 {
 	char *name = strtok(args, " "), *kind = strtok(NULL, " "), *fam = strtok(NULL, " ");
-	char *port = strtok(NULL, " ");
+	char *port = strtok(NULL, " "), *any = strtok(NULL, " ");
 	struct line *l = name ? line_by_name(name) : NULL;
 	unsigned long p;
 	int type, family;
@@ -540,9 +540,10 @@ static int do_socket(char *args, char *out, size_t len, int *fd)
 		return snprintf(out, len, "ERR no_such_line\n");
 	type = kind && !strcmp(kind, "udp") ? SOCK_DGRAM : kind && !strcmp(kind, "tcp") ? SOCK_STREAM : -1;
 	family = fam && !strcmp(fam, "4") ? AF_INET : fam && !strcmp(fam, "6") ? AF_INET6 : -1;
-	if (type < 0 || family < 0 || parse_u(port, 65535, &p) || !p || strtok(NULL, " "))
+	if (type < 0 || family < 0 || parse_u(port, 65535, &p) || !p || (any && strcmp(any, "any"))
+	    || strtok(NULL, " "))
 		return snprintf(out, len, "ERR invalid\n");
-	*fd = tunnel_socket(&tunnels, line_index(l), family, type, (uint16_t)p);
+	*fd = tunnel_socket(&tunnels, line_index(l), family, type, (uint16_t)p, !!any);
 	if (*fd < 0) {
 		int rc = *fd;
 
@@ -583,13 +584,14 @@ static void serve(int cfd)
 	int n, fd = -1, own;
 
 	/* who may connect at all is the socket's mode (0600, or 0660 with
-	 * [general] group): our own uid (root; charon's ext-aka) may do all,
-	 * the group (Asterisk) all but aka, which hands out CK/IK */
+	 * [general] group): our own uid and root (charon's ext-aka runs
+	 * ims-netctl as root) may do all, the group (Asterisk) all but aka,
+	 * which hands out CK/IK */
 	if (getsockopt(cfd, SOL_SOCKET, SO_PEERCRED, &cred, &cl) < 0) {
 		logmsg("ctl: no peer credentials: %s", strerror(errno));
 		return;
 	}
-	own = cred.uid == geteuid();
+	own = cred.uid == geteuid() || cred.uid == 0;
 	{
 		/* a client that connects and says nothing must not stall us */
 		struct timeval tv = { .tv_sec = 2 };

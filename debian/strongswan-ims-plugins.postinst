@@ -5,6 +5,9 @@
 set -e
 
 if [ "$1" = configure ] && [ -d /run/systemd/system ]; then
+	# ims-netd's drop-in for strongswan.service may be new (unpacked in
+	# the same run)
+	systemctl --system daemon-reload >/dev/null || true
 	deb-systemd-invoke try-restart strongswan.service >/dev/null || true
 fi
 

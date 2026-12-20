@@ -336,3 +336,36 @@ Chateau's SIM:
   request of a line before pjsip's transaction layer, so stateless
   responses and transactions answer to port_pc. Live after the fix: one
   OPTIONS, one 200, no retransmission.
+- TCP listener teardown (crash 2026-12-20, fixed in 0.4.0): a connection
+  pjsip's TCP listener accepted keeps `tp->factory`, and Asterisk's message
+  filter reads the listener's address from it for every message it sends.
+  The line destroyed its listener while the P-CSCF's connection stayed
+  open; the next request on it (after a module unload) made pjsip answer
+  501 through the freed listener: `pj_strdup` of a garbage length, pool
+  exception without a handler, `__longjmp_chk` SIGSEGV. Now the module
+  tracks the accepted connections (transport state callback), shuts
+  them down first and destroys the listener once they are gone. The
+  listener is bound to the wildcard of the netns and kept across
+  tunnels (an accepted connection is named by its own address, no
+  addr_name); a new netns (ims-netd restarted) gets a new one, the old
+  one goes with its connections; an unload that cannot close them is
+  refused. Verified: unload with a connection open, ims-netd restarted
+  with one open; Asterisk ran on, calls both ways after.
+- Video (0.4.0): Vodafone DE takes our offer `m=video RTP/AVPF` with
+  H.264 and rtcp-fb; towards Telekom DE the video comes back refused
+  (port 0). Telekom DE answers every INVITE with a video m-line, port 0
+  included, with 488, with or without AVPF, fmtp or a lower b=AS; a
+  voice INVITE with `;video` in the Contact goes through.
+- SMS over IP (0.4.0, 2026-12-20): Vodafone DE answers our MESSAGE with
+  RP-DATA 202, then sends the SC's RP-ACK in a MESSAGE to our contact,
+  and delivers SMS to us over IMS once the contact has `+g.3gpp.smsip`
+  (our RP-ACK report: 202). Tested: to our own number, 1 part GSM 7-bit
+  with umlauts and €, 7 parts UCS-2 with an emoji, joined. Telekom DE
+  answers 202 too, but sends the report only to a contact with
+  `+g.3gpp.smsip`; with it, the NR7101's SIM gets RP-ERROR cause 10
+  (call barred): no SMS on that SIM. So without `sms_receive` a sent SMS
+  is known as taken by the network, no more.
+- ims-netd as its own user (0.4.0): charon drops CAP_CHOWN after loading
+  its plugins, so ims-pcscf cannot fchown its files: the state directory
+  is setgid ims-netd (chowned while charon still may), its files inherit
+  the group.

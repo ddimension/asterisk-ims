@@ -1,0 +1,21 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+# What ims-netd, as its own user, needs of charon, in its group: the vici
+# socket (charon makes it root:root 0770) and the ims-pcscf plugin's state
+# directory (setgid ims-netd by the plugin, but only if the group existed
+# when charon loaded it: not so on the upgrade that made the group). Run as
+# root from strongswan.service (after charon is up) and ims-netd.service;
+# nothing to do without the group.
+set -u
+sock=/run/charon.vici
+pcscf=/run/strongswan-ims/pcscf
+getent group ims-netd >/dev/null || exit 0
+for i in 1 2 3 4 5 6 7 8 9 10; do
+	[ -S "$sock" ] && break
+	sleep 1
+done
+[ -S "$sock" ] && chgrp ims-netd "$sock"
+if [ -d "$pcscf" ]; then
+	chgrp -R ims-netd "$pcscf" && chmod 2750 "$pcscf"
+fi
+exit 0
