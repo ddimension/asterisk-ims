@@ -75,6 +75,12 @@ jobs:
         run: |
           docker run --rm -v "$PWD:/repo" -w /repo "build:${{ steps.meta.outputs.dist }}" \
             .github/ci/fetch-strongswan.sh /repo/.swsrc "$(id -u):$(id -g)"
+      # res_pjsip_ims swaps Asterisk's RTP sockets (dup2) for ones in the
+      # line's netns: checked against the Asterisk it is built for
+      - name: RTP swap guard
+        run: |
+          docker run --rm --privileged -v "$PWD:/repo:ro" \
+            "build:${{ steps.meta.outputs.dist }}" /repo/.github/ci/rtp-guard.sh /repo
       - name: Build packages
         env:
           OUT: out/${{ steps.meta.outputs.name }}__${{ steps.meta.outputs.dist }}

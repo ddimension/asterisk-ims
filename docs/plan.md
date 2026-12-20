@@ -193,8 +193,8 @@ A status command shows each effective value with the layer it comes from.
 | 0 spike (**done** 2026-12-19, docs/spike.md) | x-netns XFRM interface on the trixie kernel; card access to the Chateau's GDSP SIM over ubus/HTTPS; strongSwan with ext-aka/epdg-idr against Debian's strongSwan; a tunnel to the ePDG in a line netns; P-CSCF and inner address; a REGISTER from inside the netns up to the 401 | the 401 with Security-Server arrives in the netns |
 | 1 (**done** 2026-12-19) | `ims-netd` (card, tunnel, netns, sec-agree, fd passing: **done** with phase 0), `res_pjsip_ims` REGISTER with IMS-AKA and sec-agree, reg-event, status on the CLI and over AMI. A refresh needs a second set of client ports (TS 33.203 7.4: port_us, port_ps stay, port_uc and port_pc are new; ims-netd answers `ERR conflict` otherwise): res_pjsip_ims alternates port_uc between two values (5062/5066) with port_us 5064 fixed. Asterisk reaches the socket through `[general] group = asterisk` (all but `aka`) | registered, refreshed, re-registered after a tunnel loss |
 | 2 (**done** 2026-12-19, docs/spike.md "Phase 1 and 2") | calls MO/MT: 100rel/PRACK, DTMF (RFC 4733), the RTP sockets in the line's netns (no engine of its own: res_pjsip_ims swaps them when the first SDP goes out, section 0.10's dup2), the pjproject TCP hook (asterisk-debian 9998). Preconditions and hold: not needed by Vodafone DE so far | calls both ways with AMR-WB |
-| 3 (**done** 2026-12-19 but for several lines live) | robustness (restarts of Asterisk, charon, ims-netd; re-auth: reg event `shortened`; network de-registration; P-CSCF failover, Retry-After), the carrier options in layers (section 4, `ims show config`, `ims-netctl config`), `rsim:` backend (tested against a stand-in rsim-card), CLIR, preconditions for MT (RFC 3312), b=AS/ptime/maxptime | |
-| 4 | Debian packages, CI, APT repository; perhaps SMS over IP | |
+| 3 (**done** 2026-12-19; two lines live on the 3CX host 2026-12-19 to 2026-12-20, calls between them) | robustness (restarts of Asterisk, charon, ims-netd; re-auth: reg event `shortened`; network de-registration; P-CSCF failover, Retry-After), the carrier options in layers (section 4, `ims show config`, `ims-netctl config`), `rsim:` backend (tested against a stand-in rsim-card), CLIR, preconditions for MT (RFC 3312), b=AS/ptime/maxptime | |
+| 4 (**done** 2026-12-19, 0.4.0 on 2026-12-20) | Debian packages, CI (with the RTP swap guard, `.github/ci/rtp-guard.sh`), APT repository; then video (IR.94), SMS over IP (sending on, receiving off by default), ims-netd as its own user | in ddimension/debian_repository, live on the 3CX host |
 
 ## 6. Work outside this repository
 
@@ -223,31 +223,26 @@ debian_repository.
 
 ## 8. Test setup
 
-- The Debian host: this machine (trixie, kernel 7.0.14-pve, `esp4`, `esp6`,
-  `xfrm_user`, `xfrm_interface` available).
-- No raw `wwand modem_apdu` access, not even for the spike (decided
-  2026-12-19). The Chateau runs wwand 1.10.0_pre65 + wwand-simauth 0.1.0
-  since 2026-12-19, HTTPS on (self-signed, fingerprint pinned). rpcd login
-  `asterisk` set up 2026-12-19: ACL `wwand-simauth` only, `simauth_user`
-  on wwmodem1 only, password in sesa (CLAUDE.md), a $6$ hash on the router.
-  Checked: `list` shows only wwmodem1, `identity` ok, `aka` on wwmodem0
-  `not_allowed`, `wwand status`/`modem_apdu` refused (-32002).
-- The card: the GDSP SIM in the Mikrotik Chateau, Huawei E392 (`wwmodem1`).
-  QMI Logical Channel is refused there and AT has no CCHO/CGLA/CSIM, but
-  wwand opens a real logical channel anyway: MANAGE CHANNEL and SELECT by
-  hand over QMI UIM Send APDU, the channel in the CLA (`sim.uc`
-  `qmi_apdu_open`); wwand-ims' AKA runs that way there. A known leak (a
-  lend in APDU mode left channels 1-3 open) is fixed in wwand-rsim c7f7f37,
-  deployed on the Chateau (wwand-rsim 0.1.1_p28): channels free after a run.
-- The wwand-ims sipd line on the Chateau registers the same SIM over VoLTE:
-  stop it before each test (`/etc/init.d/wwand-ims-sipd stop`) and start it
-  again afterwards. The Chateau is the internet fallback: nothing
-  disruptive, and restore it after every test.
-- Answered: the GDSP SIM's operator (901/28) has no public ePDG (its 3GPP
-  name resolves to 127.0.0.1). The live tests use the Vodafone DE profile
-  on the Chateau's RG650E (wwmodem0, slot 2 eUICC; the internet fallback,
-  switched with the user's consent and switched back afterwards):
-  docs/spike.md 0.7.
+- The Debian host for builds and netns tests: this machine (trixie, kernel
+  7.0.14-pve, `esp4`, `esp6`, `xfrm_user`, `xfrm_interface` available);
+  builds only under /vol/release/asterisk-ims.
+- No raw `wwand modem_apdu` access (decided 2026-12-19): the cards are
+  reached through `wwand-simauth` only, rpcd logins `asterisk` with the
+  ACL `wwand-simauth`, passwords in sesa (CLAUDE.md), certificates pinned.
+- Live: the 3CX host (root@3cx.kalnet.hooya.de), production. line1 = the
+  Telekom DE SIM of the NR7101 (192.168.5.202, wwmodem0), for good
+  (wwand-ims-sipd there disabled). Vodafone DE on the Chateau's RG650E
+  (wwmodem0, eUICC profile) was line0 from 2026-12-19 to 2026-12-20; the
+  Chateau is the internet fallback again (slot 1, Telekom), line0 is out
+  (its config kept in /root/ims-line0-off-20261220 on the host), the
+  Chateau's `simauth_user asterisk` and rpcd login stay for later tests,
+  only with the user's go.
+- Without a second line there is no call between own lines: an incoming
+  test call from outside rings the real 3CX phones.
+- The GDSP SIM (901/28) of the first spike has no public ePDG (its 3GPP
+  name resolves to 127.0.0.1).
+- The `rsim:` backend is tested against a stand-in rsim-card
+  (`ims-netd/tests/fake_rsim_card.py`), not yet with a real reader.
 
 ## 9. Open questions
 
@@ -257,7 +252,10 @@ debian_repository.
 - Answered: the network takes the VoWiFi registration while the modem's
   data PDN is up on the same SIM (0.7, the modem's own IMS off).
 - Answered for Asterisk 22.12: where RTP's sockets are opened, and how the
-  wrapper swaps them (0.10). A CI test in a netns still has to guard it per
-  release.
+  wrapper swaps them (0.10). Guarded in every CI build since 2026-12-20:
+  `.github/ci/rtp-guard.sh` loads `test_ims_rtpguard.so` into the
+  repository's Asterisk; it swaps an RTP instance's sockets for ones in a
+  netns of its own and sends and receives through them, and checks in a
+  call to itself that the RTP instances exist when the SDP goes out.
 - The pjproject TCP hook: its shape is settled and tested (0.9,
   `patches/pjproject/`); whether upstream would take it is still open.

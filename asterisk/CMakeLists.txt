@@ -20,6 +20,17 @@ target_compile_options(res_pjsip_ims PRIVATE -Wno-unused-parameter -Wno-sign-com
 	-Wno-shadow -Wno-missing-field-initializers -Wno-format-nonliteral)
 install(TARGETS res_pjsip_ims LIBRARY DESTINATION ${AST_MODDIR})
 
+# CI only, not installed: what res_pjsip_ims' RTP swap assumes of this
+# Asterisk (.github/ci/rtp-guard.sh)
+add_library(test_ims_rtpguard MODULE EXCLUDE_FROM_ALL tests/test_ims_rtpguard.c)
+set_target_properties(test_ims_rtpguard PROPERTIES PREFIX "")
+target_include_directories(test_ims_rtpguard PRIVATE ${ASTERISK_INCLUDE})
+target_link_libraries(test_ims_rtpguard PRIVATE PkgConfig::ASTPJ)
+target_compile_definitions(test_ims_rtpguard PRIVATE
+	_GNU_SOURCE AST_MODULE="test_ims_rtpguard" AST_MODULE_SELF_SYM=__internal_test_ims_rtpguard_self)
+target_compile_options(test_ims_rtpguard PRIVATE -Wno-unused-parameter -Wno-sign-compare
+	-Wno-shadow -Wno-missing-field-initializers -Wno-format-nonliteral)
+
 # the SMS PDUs, without Asterisk
 add_executable(sms_pdu_test tests/sms_pdu_test.c sms_pdu.c)
 target_include_directories(sms_pdu_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
