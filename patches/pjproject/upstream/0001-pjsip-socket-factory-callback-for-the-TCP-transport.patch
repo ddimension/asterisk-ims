@@ -1,0 +1,407 @@
+From ab4c25e046985da89625506ad7e538b4b2f906c2 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Andr=C3=A9=20Valentin?= <a.valentin@ddimension.net>
+Date: Sun, 20 Dec 2026 08:26:25 +0100
+Subject: [PATCH] pjsip: socket factory callback for the TCP transport
+
+Add an optional sock_create() callback to pjsip_tcp_transport_cfg. When
+set, pjsip calls it instead of pj_sock_socket() for the listener and for
+every outgoing connection. The socket it returns is bound already, so
+pjsip skips its own bind() and SO_REUSEADDR and reads the local address
+back with getsockname(). Without the callback nothing changes.
+
+This lets an application use sockets that pjsip cannot create itself:
+a fixed local port for outgoing connections (IMS sec-agree, 3GPP TS
+33.203 7.1, protects the UE's client port), or sockets created in
+another network namespace and passed in. The UDP transport already
+allows this with pjsip_udp_transport_attach2(); TCP had no equivalent.
+
+transport_tcp_test: sock_create_test checks that the listener's and an
+outgoing connection's sockets come from the callback, and that the
+connection keeps the local port the callback bound.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ pjsip/include/pjsip/sip_transport_tcp.h |  46 +++++-
+ pjsip/src/pjsip/sip_transport_tcp.c     |  61 +++++---
+ pjsip/src/test/transport_tcp_test.c     | 181 ++++++++++++++++++++++++
+ 3 files changed, 269 insertions(+), 19 deletions(-)
+
+diff --git a/pjsip/include/pjsip/sip_transport_tcp.h b/pjsip/include/pjsip/sip_transport_tcp.h
+index 3933a48..da2756c 100644
+--- a/pjsip/include/pjsip/sip_transport_tcp.h
++++ b/pjsip/include/pjsip/sip_transport_tcp.h
+@@ -1,5 +1,5 @@
+ /* 
+- * Copyright (C) 2008-2011 Teluu Inc. (http://www.teluu.com)
++ * Copyright (C) 2008-2026 Teluu Inc. (http://www.teluu.com)
+  * Copyright (C) 2003-2008 Benny Prijono <benny@prijono.org>
+  *
+  * This program is free software; you can redistribute it and/or modify
+@@ -122,6 +122,50 @@ typedef struct pjsip_tcp_transport_cfg
+      */
+     unsigned            initial_timeout;
+ 
++    /**
++     * Optional callback to create the transport's sockets, used instead of
++     * pj_sock_socket() for the listener and for every outgoing connection.
++     * It lets the application supply sockets that pjsip cannot create
++     * itself, e.g. ones bound to a fixed local port for each connection,
++     * or created in another network namespace.
++     *
++     * The socket returned must be a stream socket of the given address
++     * family and already bound: pjsip does not bind it nor set
++     * SO_REUSEADDR on it, and reads its local address back with
++     * getsockname(). On failure *sock is ignored, and the listener is not
++     * started, or the connection fails, with the status returned.
++     *
++     * For outgoing connections the callback is called with the transport
++     * manager's lock held: it must not block for long, and must not call
++     * transport functions.
++     *
++     * @param user_data     The value of sock_create_user_data.
++     * @param af            Address family, pj_AF_INET() or pj_AF_INET6().
++     * @param local_addr    The address pjsip would bind the socket to: the
++     *                      listener's bind address (also after
++     *                      pjsip_tcp_transport_restart() with a new one),
++     *                      or for an outgoing connection the listener's
++     *                      address with port 0.
++     * @param rem_addr      The remote address for an outgoing connection,
++     *                      NULL for the listener.
++     * @param sock          The socket created.
++     *
++     * @return              PJ_SUCCESS, or the error.
++     *
++     * Default: NULL (pjsip creates and binds the sockets itself).
++     */
++    pj_status_t       (*sock_create)(void *user_data, int af,
++                                     const pj_sockaddr *local_addr,
++                                     const pj_sockaddr *rem_addr,
++                                     pj_sock_t *sock);
++
++    /**
++     * User data passed to sock_create.
++     *
++     * Default: NULL
++     */
++    void               *sock_create_user_data;
++
+ } pjsip_tcp_transport_cfg;
+ 
+ 
+diff --git a/pjsip/src/pjsip/sip_transport_tcp.c b/pjsip/src/pjsip/sip_transport_tcp.c
+index 9a52d81..f97ff9b 100644
+--- a/pjsip/src/pjsip/sip_transport_tcp.c
++++ b/pjsip/src/pjsip/sip_transport_tcp.c
+@@ -69,6 +69,11 @@ struct tcp_listener
+     pj_qos_type              qos_type;
+     pj_qos_params            qos_params;
+     pj_sockopt_params        sockopt_params;
++    pj_status_t            (*sock_create)(void *user_data, int af,
++                                          const pj_sockaddr *local_addr,
++                                          const pj_sockaddr *rem_addr,
++                                          pj_sock_t *sock);
++    void                    *sock_create_user_data;
+     pj_bool_t                reuse_addr;        
+     unsigned                 async_cnt;    
+     unsigned                 initial_timeout;
+@@ -439,6 +444,8 @@ PJ_DEF(pj_status_t) pjsip_tcp_transport_start3(
+               sizeof(cfg->qos_params));
+     pj_sockopt_params_clone(pool, &listener->sockopt_params,
+                             &cfg->sockopt_params);
++    listener->sock_create = cfg->sock_create;
++    listener->sock_create_user_data = cfg->sock_create_user_data;
+ 
+     pj_ansi_strxcpy(listener->factory.obj_name, "tcptp", 
+                     sizeof(listener->factory.obj_name));
+@@ -1067,10 +1074,20 @@ static pj_status_t lis_create_transport(pjsip_tpfactory *factory,
+ 
+     listener = (struct tcp_listener*)factory;
+ 
++    /* Listener's address and any port */
++    pj_bzero(&local_addr, sizeof(local_addr));
++    pj_sockaddr_cp(&local_addr, &listener->bound_addr);
++    pj_sockaddr_set_port(&local_addr, 0);
++
+     /* Create socket */
+-    status = pj_sock_socket(rem_addr->addr.sa_family,
+-                            pj_SOCK_STREAM() | pj_SOCK_CLOEXEC(),
+-                            0, &sock);
++    if (listener->sock_create)
++        status = (*listener->sock_create)(listener->sock_create_user_data,
++                                          rem_addr->addr.sa_family,
++                                          &local_addr, rem_addr, &sock);
++    else
++        status = pj_sock_socket(rem_addr->addr.sa_family,
++                                pj_SOCK_STREAM() | pj_SOCK_CLOEXEC(),
++                                0, &sock);
+     if (status != PJ_SUCCESS)
+         return status;
+ 
+@@ -1089,16 +1106,14 @@ static pj_status_t lis_create_transport(pjsip_tpfactory *factory,
+         }
+     }
+ 
+-    /* Bind to listener's address and any port */
+-    pj_bzero(&local_addr, sizeof(local_addr));
+-    pj_sockaddr_cp(&local_addr, &listener->bound_addr);
+-    pj_sockaddr_set_port(&local_addr, 0);
+-
+-    status = pj_sock_bind(sock, &local_addr,
+-                          pj_sockaddr_get_len(&local_addr));
+-    if (status != PJ_SUCCESS) {
+-        pj_sock_close(sock);
+-        return status;
++    /* Bind (a socket from sock_create is bound already) */
++    if (!listener->sock_create) {
++        status = pj_sock_bind(sock, &local_addr,
++                              pj_sockaddr_get_len(&local_addr));
++        if (status != PJ_SUCCESS) {
++            pj_sock_close(sock);
++            return status;
++        }
+     }
+ 
+     /* Get the local port */
+@@ -1822,7 +1837,15 @@ PJ_DEF(pj_status_t) pjsip_tcp_transport_lis_start(pjsip_tpfactory *factory,
+     af = pjsip_transport_type_get_af(listener->factory.type);
+ 
+     /* Create socket */
+-    status = pj_sock_socket(af, pj_SOCK_STREAM() | pj_SOCK_CLOEXEC(), 0, &sock);
++    if (listener->sock_create) {
++        status = (*listener->sock_create)(listener->sock_create_user_data,
++                                          af, listener_addr, NULL, &sock);
++        if (status != PJ_SUCCESS)
++            sock = PJ_INVALID_SOCKET;
++    } else {
++        status = pj_sock_socket(af, pj_SOCK_STREAM() | pj_SOCK_CLOEXEC(),
++                                0, &sock);
++    }
+     if (status != PJ_SUCCESS)
+         goto on_error;
+ 
+@@ -1833,7 +1856,7 @@ PJ_DEF(pj_status_t) pjsip_tcp_transport_lis_start(pjsip_tpfactory *factory,
+                                 "SIP TCP listener socket");
+ 
+     /* Apply SO_REUSEADDR */
+-    if (listener->reuse_addr) {
++    if (listener->reuse_addr && !listener->sock_create) {
+         int enabled = 1;
+         status = pj_sock_setsockopt(sock, pj_SOL_SOCKET(), pj_SO_REUSEADDR(),
+                                     &enabled, sizeof(enabled));
+@@ -1852,9 +1875,11 @@ PJ_DEF(pj_status_t) pjsip_tcp_transport_lis_start(pjsip_tpfactory *factory,
+         }
+     }
+ 
+-    status = pj_sock_bind(sock, listener_addr, addr_len);
+-    if (status != PJ_SUCCESS)
+-        goto on_error;
++    if (!listener->sock_create) {
++        status = pj_sock_bind(sock, listener_addr, addr_len);
++        if (status != PJ_SUCCESS)
++            goto on_error;
++    }
+ 
+     /* Retrieve the bound address */
+     status = pj_sock_getsockname(sock, &listener->factory.local_addr, 
+diff --git a/pjsip/src/test/transport_tcp_test.c b/pjsip/src/test/transport_tcp_test.c
+index bf0e42b..35e9476 100644
+--- a/pjsip/src/test/transport_tcp_test.c
++++ b/pjsip/src/test/transport_tcp_test.c
+@@ -475,6 +475,183 @@ on_return:
+     return ret;
+ }
+ 
++/*
++ * sock_create: the listener's socket and every outgoing connection's come
++ * from the application's factory, bound already; pjsip uses them as they
++ * are (no bind of its own), so they keep the address and port the factory
++ * chose.
++ */
++static unsigned sc_listener_calls, sc_conn_calls;
++static pj_uint16_t sc_conn_port;
++static void *sc_user_data;
++static pj_bool_t sc_local_ok;
++
++static pj_status_t sc_bound(int af, pj_sock_t *sock, pj_uint16_t *port)
++{
++    pj_str_t localhost = pj_str("127.0.0.1");
++    pj_sockaddr addr;
++    int addr_len = sizeof(addr);
++    pj_status_t status;
++
++    status = pj_sock_socket(af, pj_SOCK_STREAM(), 0, sock);
++    if (status != PJ_SUCCESS)
++        return status;
++    pj_sockaddr_init(af, &addr, &localhost, 0);
++    status = pj_sock_bind(*sock, &addr, pj_sockaddr_get_len(&addr));
++    if (status == PJ_SUCCESS)
++        status = pj_sock_getsockname(*sock, &addr, &addr_len);
++    if (status != PJ_SUCCESS) {
++        pj_sock_close(*sock);
++        *sock = PJ_INVALID_SOCKET;
++        return status;
++    }
++    if (port)
++        *port = pj_sockaddr_get_port(&addr);
++    return PJ_SUCCESS;
++}
++
++static pj_status_t sc_create(void *user_data, int af,
++                             const pj_sockaddr *local_addr,
++                             const pj_sockaddr *rem_addr, pj_sock_t *sock)
++{
++    pj_str_t localhost = pj_str("127.0.0.1");
++    pj_sockaddr lo;
++
++    sc_user_data = user_data;
++    pj_sockaddr_init(af, &lo, &localhost, 0);
++    if (!local_addr || pj_sockaddr_cmp(local_addr, &lo) != 0)
++        sc_local_ok = PJ_FALSE;
++    if (!rem_addr) {
++        ++sc_listener_calls;
++        return sc_bound(af, sock, NULL);
++    }
++    ++sc_conn_calls;
++    return sc_bound(af, sock, &sc_conn_port);
++}
++
++static int sock_create_test(void)
++{
++    pjsip_tcp_transport_cfg cfg;
++    pjsip_tpfactory *tpfactory = NULL;
++    pjsip_transport *tp = NULL;
++    pjsip_tpselector tp_sel;
++    pj_str_t localhost = pj_str("127.0.0.1");
++    pj_sockaddr peer_addr, rem_addr;
++    pj_sock_t peer = PJ_INVALID_SOCKET, conn = PJ_INVALID_SOCKET;
++    pj_uint16_t peer_port = 0;
++    int addr_len;
++    unsigned i;
++    pj_status_t status;
++    int ret = 0;
++
++    PJ_LOG(3,(THIS_FILE, "  sock_create test"));
++
++    sc_listener_calls = sc_conn_calls = 0;
++    sc_conn_port = 0;
++    sc_user_data = NULL;
++    sc_local_ok = PJ_TRUE;
++
++    pjsip_tcp_transport_cfg_default(&cfg, pj_AF_INET());
++    pj_sockaddr_init(pj_AF_INET(), &cfg.bind_addr, &localhost, 0);
++    cfg.sock_create = &sc_create;
++    cfg.sock_create_user_data = &cfg;
++    status = pjsip_tcp_transport_start3(endpt, &cfg, &tpfactory);
++    if (status != PJ_SUCCESS) {
++        app_perror("   Error: unable to start TCP transport", status);
++        return -140;
++    }
++    if (sc_listener_calls != 1 || sc_conn_calls != 0 ||
++        sc_user_data != &cfg)
++    {
++        PJ_LOG(3,(THIS_FILE, "   error: listener socket not from "
++                             "sock_create"));
++        ret = -141;
++        goto on_return;
++    }
++    if (pj_sockaddr_get_port(&tpfactory->local_addr) == 0) {
++        PJ_LOG(3,(THIS_FILE, "   error: listener has no port"));
++        ret = -142;
++        goto on_return;
++    }
++
++    /* A peer to connect to */
++    status = sc_bound(pj_AF_INET(), &peer, &peer_port);
++    if (status == PJ_SUCCESS)
++        status = pj_sock_listen(peer, 1);
++    if (status != PJ_SUCCESS) {
++        app_perror("   Error: unable to create peer", status);
++        ret = -143;
++        goto on_return;
++    }
++
++    pj_sockaddr_init(pj_AF_INET(), &rem_addr, &localhost, peer_port);
++    pj_bzero(&tp_sel, sizeof(tp_sel));
++    tp_sel.type = PJSIP_TPSELECTOR_LISTENER;
++    tp_sel.u.listener = tpfactory;
++    status = pjsip_endpt_acquire_transport2(endpt, PJSIP_TRANSPORT_TCP,
++                                            &rem_addr,
++                                            pj_sockaddr_get_len(&rem_addr),
++                                            &tp_sel, NULL, &tp);
++    if (status != PJ_SUCCESS) {
++        app_perror("   Error: unable to acquire TCP transport", status);
++        ret = -144;
++        goto on_return;
++    }
++    if (!sc_local_ok) {
++        PJ_LOG(3,(THIS_FILE, "   error: sock_create not given the bind "
++                             "address"));
++        ret = -148;
++        goto on_return;
++    }
++    if (sc_conn_calls != 1 || sc_conn_port == 0) {
++        PJ_LOG(3,(THIS_FILE, "   error: connection socket not from "
++                             "sock_create"));
++        ret = -145;
++        goto on_return;
++    }
++
++    /* The connection comes from the port the factory bound */
++    for (i = 0; i < 50 && conn == PJ_INVALID_SOCKET; ++i) {
++        pj_fd_set_t rset;
++        pj_time_val timeout = { 0, 0 };
++
++        flush_events(100);
++        PJ_FD_ZERO(&rset);
++        PJ_FD_SET(peer, &rset);
++        if (pj_sock_select((int)peer + 1, &rset, NULL, NULL, &timeout) > 0) {
++            addr_len = sizeof(peer_addr);
++            status = pj_sock_accept(peer, &conn, &peer_addr, &addr_len);
++            if (status != PJ_SUCCESS)
++                conn = PJ_INVALID_SOCKET;
++        }
++    }
++    if (conn == PJ_INVALID_SOCKET) {
++        PJ_LOG(3,(THIS_FILE, "   error: no connection to the peer"));
++        ret = -146;
++        goto on_return;
++    }
++    if (pj_sockaddr_get_port(&peer_addr) != sc_conn_port) {
++        PJ_LOG(3,(THIS_FILE, "   error: connection from port %d, "
++                             "sock_create bound %d",
++                  pj_sockaddr_get_port(&peer_addr), sc_conn_port));
++        ret = -147;
++    }
++
++on_return:
++    if (tp) {
++        pjsip_transport_shutdown(tp);
++        pjsip_transport_dec_ref(tp);
++    }
++    if (tpfactory)
++        (*tpfactory->destroy)(tpfactory);
++    flush_events(500);
++    if (conn != PJ_INVALID_SOCKET)
++        pj_sock_close(conn);
++    if (peer != PJ_INVALID_SOCKET)
++        pj_sock_close(peer);
++    return ret;
++}
++
+ int transport_tcp_test(void)
+ {
+     enum { SEND_RECV_LOOP = 8 };
+@@ -498,6 +675,10 @@ int transport_tcp_test(void)
+     if (status != 0)
+         return status;
+ 
++    status = sock_create_test();
++    if (status != 0)
++        return status;
++
+     status = listener_destroy_local_name_test();
+     if (status != 0)
+         return status;
+-- 
+2.47.3
+
