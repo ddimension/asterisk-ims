@@ -65,6 +65,12 @@ card = wwand:https://127.0.0.1:$port/ubus#modem=wwmodem1
 tls_sha256 = $fp2
 username = asterisk
 password_file = $work/line.secret
+
+[nopin]
+; no tls_sha256: CA store and host name, which a self-signed certificate fails
+card = wwand:https://127.0.0.1:$port/ubus#modem=wwmodem1
+username = asterisk
+password_file = $work/line.secret
 EOF
 
 # the admin's check: the good line passes, the wrong pin is reported
@@ -122,6 +128,19 @@ rc=0; out=$(c identity wrongpin 2>&1) && rc=1
 [ "$out" = "ERR transport" ] || rc=1
 grep -q "certificate does not match tls_sha256" "$work/netd.log" || rc=1
 check $rc "a certificate that does not match the pin is refused"
+
+rc=0; out=$(c identity nopin 2>&1) && rc=1
+[ "$out" = "ERR transport" ] || rc=1
+# not trusted, or (a build chroot without ca-certificates) no CA store at all
+grep -qE "certificate is not trusted|no CA store on this host" "$work/netd.log" || rc=1
+check $rc "without a pin a self-signed certificate is refused (CA store, host name)"
+
+# an empty pin is a mistake, not the CA check
+printf '[general]\nsocket = %s/run/ctl2\ntunnel = no\n[l]\ncard = wwand:https://127.0.0.1:%s/ubus#modem=wwmodem1\ntls_sha256 =\nusername = asterisk\npassword_file = %s/line.secret\n' \
+	"$work" "$port" "$work" > "$work/empty-pin.conf"
+rc=0; "$netd" -t -c "$work/empty-pin.conf" > "$work/empty-pin.out" 2>&1 && rc=1
+grep -q "tls_sha256 is empty" "$work/empty-pin.out" || rc=1
+check $rc "an empty tls_sha256 is a configuration error"
 
 out=$(c status 2>&1) || true
 rc=0; echo "$out" | grep -q '^line0 ' || rc=1

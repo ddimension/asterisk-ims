@@ -12,7 +12,8 @@
  *
  *   [line0]                             ; any other section is a line
  *   card = wwand:https://192.0.2.1/ubus#modem=wwmodem1
- *   tls_sha256 = AA:BB:...              ; the router's certificate
+ *   tls_sha256 = AA:BB:...              ; the router's certificate; none:
+ *                                       ; CA store and host name
  *   username = asterisk                 ; the rpcd login
  *   password_credential = line0-rpcd    ; $CREDENTIALS_DIRECTORY/<name>
  *   ; or: password_file = /etc/ims-netd/line0.secret (mode 0600, root)

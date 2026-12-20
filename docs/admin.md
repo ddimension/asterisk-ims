@@ -62,7 +62,14 @@ section 1 is not needed and the line owns the card.
 
        openssl x509 -noout -fingerprint -sha256 -in "$(uci get uhttpd.main.cert)"
 
-   (`-inform der` if the file is DER.)
+   (`-inform der` if the file is DER.) It goes into `tls_sha256`: the
+   connection to the router carries the rpcd password and the SIM's
+   answers (RES, CK, IK), outside the IPsec tunnel, which is built from
+   them. Without `tls_sha256` the certificate is checked the usual way,
+   against the host's CA store and the host name of the `card =` URL: a
+   certificate from a CA the host trusts, with that name (or IP) in its
+   SAN. uhttpd's self-signed certificate fails that check; it needs the
+   pin. Unchecked is not possible.
 
 ## 2. On the Asterisk host
 
@@ -116,7 +123,7 @@ section 1 is not needed and the line owns the card.
 
        [line0]
        card = wwand:https://192.0.2.1/ubus#modem=wwmodem0
-       tls_sha256 = AA:BB:...:FF
+       tls_sha256 = AA:BB:...:FF   ; leave out for a CA-signed certificate
        username = asterisk
        password_file = /etc/ims-netd/credentials/line0
 
@@ -181,6 +188,8 @@ section 1 is not needed and the line owns the card.
    |---|---|
    | `not_allowed` | the login is not in the modem's `simauth_user` list (router step 3) |
    | `transport ... does not match tls_sha256` | wrong fingerprint, or another certificate on the router |
+   | `transport ... certificate is not trusted` | no `tls_sha256`, and the router's certificate is self-signed, from a CA the host does not trust, or not made out to the URL's host name |
+   | `transport ... no CA store on this host` | no `tls_sha256`, and `ca-certificates` is not installed |
    | `auth` | wrong username or password |
    | `no_card`, `no_modem` | the modem has no SIM in its active slot, or is down |
    | `resolves only to loopback` | the operator has no public ePDG under its 3GPP name: VoWiFi needs `epdg =`, if the operator has one at all |

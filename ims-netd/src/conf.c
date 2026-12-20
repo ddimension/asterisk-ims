@@ -289,6 +289,10 @@ int conf_load(const char *path, struct conf *c, char *err, size_t errlen)
 			if (set_str(cur->card, sizeof(cur->card), v))
 				FAIL("card too long");
 		} else if (!strcmp(k, "tls_sha256")) {
+			/* empty is a pin left out by mistake, not "check the CA" */
+			if (!*v)
+				FAIL("tls_sha256 is empty: give the fingerprint, or leave the "
+					"key out for the CA store and host name check");
 			if (set_str(cur->tls_sha256, sizeof(cur->tls_sha256), v))
 				FAIL("tls_sha256 too long");
 		} else if (!strcmp(k, "username")) {
@@ -333,9 +337,9 @@ int conf_load(const char *path, struct conf *c, char *err, size_t errlen)
 			return -1;
 		}
 		if (!strncmp(l->card, "wwand:", 6) &&
-		    (!l->tls_sha256[0] || !l->username[0] ||
+		    (!l->username[0] ||
 		     (!l->password_file[0] && !l->password_credential[0]))) {
-			snprintf(err, errlen, "%s: [%s] a wwand: card needs tls_sha256, username and "
+			snprintf(err, errlen, "%s: [%s] a wwand: card needs username and "
 				"password_file or password_credential", path, l->name);
 			return -1;
 		}

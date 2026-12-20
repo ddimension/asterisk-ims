@@ -9,7 +9,10 @@
  *
  * - The router's certificate is pinned by its SHA-256 fingerprint
  *   (`tls_sha256`), in place of a CA and a host name: routers carry
- *   self-signed certificates. No pin, no connection; plain http is refused.
+ *   self-signed certificates. Without a pin the certificate is checked the
+ *   usual way, against the system's CA store and the URL's host name (a
+ *   certificate from a CA the host trusts; an IP in the URL must be in its
+ *   SAN). Never unchecked; plain http is refused.
  * - The rpcd login (`username`/`password`) gets a session with a long
  *   timeout; every access renews it. When uhttpd refuses the session
  *   (-32002: expired, or rpcd restarted), we log in again once and repeat
@@ -47,6 +50,7 @@ struct card_wwand {
 	char *password;
 	unsigned timeout;
 	uint8_t pin[32];
+	int pinned;                 /* tls_sha256 given; else CA and host name */
 	char sid[64];
 	char rx[RX_MAX];
 	size_t rx_len;
@@ -164,8 +168,14 @@ static json_object *post(struct card_wwand *w, const char *body, int *err)
 	curl_easy_getinfo(w->curl, CURLINFO_RESPONSE_CODE, &http);
 	if (rc != CURLE_OK) {
 		*err = CARD_E_TRANSPORT;
-		if (w->pin_seen < 0)
+		if (w->pinned && w->pin_seen < 0)
 			detail(w, "the router's certificate does not match tls_sha256");
+		else if (!w->pinned && rc == CURLE_SSL_CACERT_BADFILE)
+			detail(w, "no CA store on this host (install ca-certificates), "
+				"or set tls_sha256");
+		else if (!w->pinned && rc == CURLE_PEER_FAILED_VERIFICATION)
+			detail(w, "the router's certificate is not trusted (no tls_sha256: "
+				"checked against the CA store and the host name)");
 		else
 			detail(w, curl_easy_strerror(rc));
 		rx_wipe(w);
@@ -177,7 +187,7 @@ static json_object *post(struct card_wwand *w, const char *body, int *err)
 		/* a new connection must have passed the pin: proof that our verify
 		 * callback ran (the session cache is off, so no resumption) */
 		curl_easy_getinfo(w->curl, CURLINFO_NUM_CONNECTS, &connects);
-		if (connects > 0 && w->pin_seen != 1) {
+		if (w->pinned && connects > 0 && w->pin_seen != 1) {
 			*err = CARD_E_TRANSPORT;
 			detail(w, "the certificate pin was not checked: refused");
 			rx_wipe(w);
@@ -509,14 +519,18 @@ struct card *card_wwand_open(const struct card_conf *conf, const char *rest, int
 	w->username = strdup(conf->username);
 	w->password = strdup(conf->password);
 	w->timeout = conf->session_timeout ? conf->session_timeout : 86400;
+	w->pinned = conf->tls_sha256 && conf->tls_sha256[0];
 	if (!w->url || !w->modem || !w->username || !w->password ||
-	    pin_parse(conf->tls_sha256, w->pin) < 0 || !(w->curl = curl_easy_init())) {
+	    (w->pinned && pin_parse(conf->tls_sha256, w->pin) < 0) ||
+	    !(w->curl = curl_easy_init())) {
 		w_close(&w->c);
 		return NULL;
 	}
 
 	/*
-	 * The pin replaces the CA and the host name. VERIFYPEER off: curl then
+	 * Without a pin: libcurl's own checks, CA store and host name, on.
+	 *
+	 * With one, the pin replaces the CA and the host name. VERIFYPEER off: curl then
 	 * loads no CA store (a host without ca-certificates works), and our
 	 * SSL_CTX callback, which needs libcurl's OpenSSL flavour, sets
 	 * SSL_VERIFY_PEER with verify_cb, so a mismatch aborts the handshake.
@@ -527,7 +541,7 @@ struct card *card_wwand_open(const struct card_conf *conf, const char *rest, int
 	{
 		const curl_version_info_data *vi = curl_version_info(CURLVERSION_NOW);
 
-		if (!vi || !vi->ssl_version || strncmp(vi->ssl_version, "OpenSSL", 7)) {
+		if (w->pinned && (!vi || !vi->ssl_version || strncmp(vi->ssl_version, "OpenSSL", 7))) {
 			detail(w, "libcurl is not built with OpenSSL: the certificate pin needs it");
 			w_close(&w->c);
 			return NULL;
@@ -544,11 +558,17 @@ struct card *card_wwand_open(const struct card_conf *conf, const char *rest, int
 	    curl_easy_setopt(w->curl, CURLOPT_WRITEFUNCTION, rx_cb) ||
 	    curl_easy_setopt(w->curl, CURLOPT_WRITEDATA, w) ||
 	    curl_easy_setopt(w->curl, CURLOPT_HTTPHEADER, w->headers) ||
-	    curl_easy_setopt(w->curl, CURLOPT_SSL_SESSIONID_CACHE, 0L) ||
-	    curl_easy_setopt(w->curl, CURLOPT_SSL_VERIFYPEER, 0L) ||
-	    curl_easy_setopt(w->curl, CURLOPT_SSL_VERIFYHOST, 0L) ||
-	    curl_easy_setopt(w->curl, CURLOPT_SSL_CTX_FUNCTION, ssl_ctx_cb) ||
-	    curl_easy_setopt(w->curl, CURLOPT_SSL_CTX_DATA, w)) {
+	    curl_easy_setopt(w->curl, CURLOPT_SSL_SESSIONID_CACHE, 0L)) {
+		w_close(&w->c);
+		return NULL;
+	}
+	if (w->pinned
+	    ? (curl_easy_setopt(w->curl, CURLOPT_SSL_VERIFYPEER, 0L) ||
+	       curl_easy_setopt(w->curl, CURLOPT_SSL_VERIFYHOST, 0L) ||
+	       curl_easy_setopt(w->curl, CURLOPT_SSL_CTX_FUNCTION, ssl_ctx_cb) ||
+	       curl_easy_setopt(w->curl, CURLOPT_SSL_CTX_DATA, w))
+	    : (curl_easy_setopt(w->curl, CURLOPT_SSL_VERIFYPEER, 1L) ||
+	       curl_easy_setopt(w->curl, CURLOPT_SSL_VERIFYHOST, 2L))) {
 		w_close(&w->c);
 		return NULL;
 	}

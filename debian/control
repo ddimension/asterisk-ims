@@ -46,6 +46,7 @@ Depends: ${shlibs:Depends},
          charon-systemd,
          libstrongswan-extra-plugins,
          strongswan-ims-plugins (= ${binary:Version})
+Recommends: ca-certificates
 Suggests: rsim-card
 Description: IMS over VoWiFi for Asterisk: the network helper
  ims-netd makes a SIM's number usable as a line by Asterisk over VoWiFi.
