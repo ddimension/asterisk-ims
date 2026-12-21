@@ -1,0 +1,848 @@
+From 39d9214bcf447515cc9b36a213d55c9db6409dd3 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Andr=C3=A9=20Valentin?= <a.valentin@ddimension.net>
+Date: Mon, 21 Dec 2026 11:20:36 +0100
+Subject: [PATCH] res_rtp_asterisk: Allow a module to supply an RTP instance's
+ sockets.
+
+Add a socket callback to ast_rtp_instance_options. When it is set, the
+asterisk RTP engine asks it for the RTP socket (for each port it tries)
+and the RTCP socket, instead of creating and binding them itself. The
+socket may be bound elsewhere than the engine asked: the instance takes
+its local addresses from the sockets, and keeps them when the remote
+address is set. The engine owns the socket, makes it
+non-blocking and closes it. The callback's data is an ao2 object that
+the instance holds until it is destroyed, since RTCP may be set up
+later. Such an instance gets no ICE session, as ICE's candidates and
+TURN would not use the callback's sockets.
+
+Add a session supplement callback, rtp_instance_options, that
+res_pjsip_sdp_rtp calls before it creates an RTP instance for a media
+stream, so a module can set the callback per session, or refuse.
+
+This lets a module use sockets Asterisk cannot open itself, such as ones
+opened in another network namespace by a privileged helper and passed
+in over a Unix socket, without giving Asterisk the privileges. Our use
+is an IMS (VoWiFi) line whose media runs over an IPsec tunnel in a
+namespace of its own. Today the module has to dup2() its sockets over
+the ones res_rtp_asterisk opened.
+
+The test rtp_port_exhaustion declared its options uninitialized. It now
+zeroes them, so the new fields keep their defaults.
+
+Tests: /res/res_rtp/rtp_socket_callback covers a busy port, a
+non-retryable error, the sockets and their local addresses, RTCP and
+rtcp-mux, that the engine closes the sockets, the data's reference, and
+a failing callback.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+
+Assisted-by: Claude Opus 5.5
+
+DeveloperNote: struct ast_rtp_instance_options has two new fields,
+socket_cb and socket_data, and ast_rtp_instance_get_socket_cb() returns
+the callback to RTP engines. struct ast_sip_session_supplement has a new
+callback, rtp_instance_options. Initialize ast_rtp_instance_options with
+{ 0, } so that new fields keep their defaults.
+---
+ include/asterisk/res_pjsip_session.h |  28 ++++
+ include/asterisk/rtp_engine.h        |  94 +++++++++++
+ main/rtp_engine.c                    |  21 +++
+ res/res_pjsip_sdp_rtp.c              |  44 ++++--
+ res/res_rtp_asterisk.c               | 140 +++++++++++++----
+ tests/test_res_rtp.c                 | 226 ++++++++++++++++++++++++++-
+ 6 files changed, 509 insertions(+), 44 deletions(-)
+
+diff --git a/include/asterisk/res_pjsip_session.h b/include/asterisk/res_pjsip_session.h
+index fd9486d..83408a9 100644
+--- a/include/asterisk/res_pjsip_session.h
++++ b/include/asterisk/res_pjsip_session.h
+@@ -51,6 +51,7 @@ struct pjmedia_sdp_media;
+ struct pjmedia_sdp_session;
+ struct ast_dsp;
+ struct ast_udptl;
++struct ast_rtp_instance_options;
+ 
+ /*! \brief T.38 states for a session */
+ enum ast_sip_session_t38state {
+@@ -401,6 +402,33 @@ struct ast_sip_session_supplement {
+ 	int (*session_create)(struct ast_sip_endpoint *endpoint,
+ 		struct ast_sip_contact *contact, const char *location,
+ 		const char *request_user, struct ast_stream_topology *req_topology);
++	/*!
++	 * \brief Called before an RTP instance is created for a media stream
++	 *
++	 * The supplement may change the options the instance is created with,
++	 * e.g. set a socket callback (struct ast_rtp_instance_options) so that
++	 * the instance's sockets come from the module. The options are filled
++	 * in from the endpoint's configuration before; supplements are called
++	 * in priority order, each seeing the changes of the ones before.
++	 *
++	 * This method is always called from a SIP servant thread.
++	 *
++	 * \since 20.23.0
++	 * \since 22.13.0
++	 * \since 23.7.0
++	 * \since 24.1.0
++	 *
++	 * \param session The session
++	 * \param session_media The media stream the instance is for
++	 * \param options The options to create the instance with
++	 *
++	 * \retval 0 Create the instance
++	 * \retval non-zero Do not: the stream fails as if the instance could
++	 *         not be created
++	 */
++	int (*rtp_instance_options)(struct ast_sip_session *session,
++		struct ast_sip_session_media *session_media,
++		struct ast_rtp_instance_options *options);
+ };
+ 
+ enum ast_sip_session_sdp_stream_defer {
+diff --git a/include/asterisk/rtp_engine.h b/include/asterisk/rtp_engine.h
+index 38af5ac..6c3c169 100644
+--- a/include/asterisk/rtp_engine.h
++++ b/include/asterisk/rtp_engine.h
+@@ -980,12 +980,69 @@ struct ast_rtp_instance *ast_rtp_instance_new(const char *engine_name,
+                 struct ast_sched_context *sched, const struct ast_sockaddr *sa,
+                 void *data);
+ 
++/*!
++ * \brief The socket of an RTP instance that a socket callback is asked for
++ *
++ * \since 20.23.0
++ * \since 22.13.0
++ * \since 23.7.0
++ * \since 24.1.0
++ */
++enum ast_rtp_instance_socket_type {
++	/*! The RTP socket */
++	AST_RTP_INSTANCE_SOCKET_RTP = 0,
++	/*! The RTCP socket (standard RTCP, not multiplexed) */
++	AST_RTP_INSTANCE_SOCKET_RTCP,
++};
++
++/*!
++ * \brief Callback that creates an RTP instance's socket instead of the engine
++ *
++ * \param type Which socket: RTP or RTCP
++ * \param bind_addr The address and port the engine would bind the socket to
++ * \param data The socket_data of the instance's options
++ *
++ * The socket returned must be a UDP socket, already bound. It need not be
++ * bound to \p bind_addr: the engine takes the socket's local address from
++ * getsockname(). This lets a module supply sockets the engine cannot create
++ * itself, e.g. ones opened in another network namespace and passed in.
++ *
++ * The engine owns the socket once it is returned and closes it. It makes
++ * the socket non-blocking; it does not set the options it sets on sockets
++ * it creates itself, but QoS (TOS, CoS) is still applied later.
++ *
++ * The callback is called with the RTP instance locked, from any thread,
++ * also after the instance was created (RTCP, unbundling): it must not
++ * block for long. The module providing it must stay loaded as long as an
++ * instance using it exists, e.g. by a module reference that socket_data
++ * holds and drops in its destructor.
++ *
++ * With a socket callback, the engine creates no ICE session: ICE's host
++ * candidates and TURN would not come from the callback's sockets.
++ *
++ * \note Only the "asterisk" RTP engine (res_rtp_asterisk) uses it; other
++ *       engines ignore it.
++ *
++ * \retval >=0 The socket
++ * \retval -1 Failure, with errno set. For the RTP socket, EADDRINUSE and
++ *         EACCES make the engine try the next port of its range.
++ *
++ * \since 20.23.0
++ * \since 22.13.0
++ * \since 23.7.0
++ * \since 24.1.0
++ */
++typedef int (*ast_rtp_instance_socket_cb)(enum ast_rtp_instance_socket_type type,
++	const struct ast_sockaddr *bind_addr, void *data);
++
+ /*!
+  * \brief Options for creating a new RTP instance
+  *
+  * This structure allows passing additional options when creating an
+  * RTP instance via \ref ast_rtp_instance_new_with_options. New fields
+  * can be added in the future without changing the function signature.
++ * Initialize it with { 0, } (or designated initializers), so that fields
++ * added later keep their defaults.
+  *
+  * \since 20.20.0
+  * \since 22.10.0
+@@ -996,6 +1053,24 @@ struct ast_rtp_instance_options {
+ 	unsigned int port_start;
+ 	/*! Ending port number for this instance (0 to use global) */
+ 	unsigned int port_end;
++	/*!
++	 * \brief Creates the instance's sockets instead of the engine (NULL: the engine does)
++	 * \since 20.23.0
++	 * \since 22.13.0
++	 * \since 23.7.0
++	 * \since 24.1.0
++	 */
++	ast_rtp_instance_socket_cb socket_cb;
++	/*!
++	 * \brief Passed to socket_cb. NULL or an ao2 object: the instance holds
++	 * a reference to it until it is destroyed, as the RTCP socket may be
++	 * created after the instance.
++	 * \since 20.23.0
++	 * \since 22.13.0
++	 * \since 23.7.0
++	 * \since 24.1.0
++	 */
++	void *socket_data;
+ };
+ 
+ /*!
+@@ -2780,6 +2855,25 @@ unsigned int ast_rtp_instance_get_port_start(struct ast_rtp_instance *instance);
+  */
+ unsigned int ast_rtp_instance_get_port_end(struct ast_rtp_instance *instance);
+ 
++/*!
++ * \brief Get the socket callback of an RTP instance
++ *
++ * \param instance The RTP instance
++ * \param[out] data Set to the callback's socket_data (NULL: not wanted)
++ *
++ * \return The socket callback given in the instance's options, or NULL if
++ *         the engine creates the sockets itself
++ *
++ * \note For RTP engines.
++ *
++ * \since 20.23.0
++ * \since 22.13.0
++ * \since 23.7.0
++ * \since 24.1.0
++ */
++ast_rtp_instance_socket_cb ast_rtp_instance_get_socket_cb(struct ast_rtp_instance *instance,
++	void **data);
++
+ /*!
+  * \brief Get the RTP engine in use on an RTP instance
+  *
+diff --git a/main/rtp_engine.c b/main/rtp_engine.c
+index 13ba5b4..1db461f 100644
+--- a/main/rtp_engine.c
++++ b/main/rtp_engine.c
+@@ -236,6 +236,10 @@ struct ast_rtp_instance {
+ 	unsigned int rtp_port_start;
+ 	/*! Per-instance RTP port range end (0 means use global) */
+ 	unsigned int rtp_port_end;
++	/*! Creates the instance's sockets instead of the engine (NULL: the engine does) */
++	ast_rtp_instance_socket_cb socket_cb;
++	/*! Passed to socket_cb; an ao2 object we hold a reference to, or NULL */
++	void *socket_data;
+ };
+ 
+ /*!
+@@ -455,6 +459,8 @@ static void instance_destructor(void *obj)
+ 
+ 	ast_rtp_codecs_payloads_destroy(&instance->codecs);
+ 
++	ao2_cleanup(instance->socket_data);
++
+ 	AST_VECTOR_FREE(&instance->extmap_enabled);
+ 	AST_VECTOR_FREE(&instance->extmap_negotiated);
+ 	AST_VECTOR_FREE(&instance->extmap_unique_ids);
+@@ -556,6 +562,12 @@ struct ast_rtp_instance *ast_rtp_instance_new_with_options(const char *engine_na
+ 	instance->rtp_port_start = port_start;
+ 	instance->rtp_port_end = port_end;
+ 
++	/* And the socket callback, which the engine may also use later (RTCP) */
++	if (options && options->socket_cb) {
++		instance->socket_cb = options->socket_cb;
++		instance->socket_data = ao2_bump(options->socket_data);
++	}
++
+ 	if (ast_rtp_codecs_payloads_initialize(&instance->codecs)) {
+ 		ao2_ref(instance, -1);
+ 		return NULL;
+@@ -2980,6 +2992,15 @@ unsigned int ast_rtp_instance_get_port_end(struct ast_rtp_instance *instance)
+ 	return instance->rtp_port_end;
+ }
+ 
++ast_rtp_instance_socket_cb ast_rtp_instance_get_socket_cb(struct ast_rtp_instance *instance,
++	void **data)
++{
++	if (data) {
++		*data = instance->socket_data;
++	}
++	return instance->socket_cb;
++}
++
+ struct ast_rtp_engine *ast_rtp_instance_get_engine(struct ast_rtp_instance *instance)
+ {
+ 	return instance->engine;
+diff --git a/res/res_pjsip_sdp_rtp.c b/res/res_pjsip_sdp_rtp.c
+index 9d0b5d2..68254f1 100644
+--- a/res/res_pjsip_sdp_rtp.c
++++ b/res/res_pjsip_sdp_rtp.c
+@@ -334,6 +334,11 @@ static int create_rtp(struct ast_sip_session *session, struct ast_sip_session_me
+ 	struct ast_rtp_engine_ice *ice;
+ 	struct ast_sockaddr temp_media_address;
+ 	struct ast_sockaddr *media_address =  &address_rtp;
++	struct ast_rtp_instance_options options = {
++		.port_start = session->endpoint->media.rtp.port_start,
++		.port_end = session->endpoint->media.rtp.port_end,
++	};
++	struct ast_sip_session_supplement *supplement;
+ 
+ 	if (session->endpoint->media.bind_rtp_to_media_address && !ast_strlen_zero(session->endpoint->media.address)) {
+ 		if (ast_sockaddr_parse(&temp_media_address, session->endpoint->media.address, 0)) {
+@@ -373,25 +378,32 @@ static int create_rtp(struct ast_sip_session *session, struct ast_sip_session_me
+ 		}
+ 	}
+ 
+-	if (session->endpoint->media.rtp.port_start && session->endpoint->media.rtp.port_end) {
+-		struct ast_rtp_instance_options options = {
+-			.port_start = session->endpoint->media.rtp.port_start,
+-			.port_end = session->endpoint->media.rtp.port_end,
+-		};
+-		if (!(session_media->rtp = ast_rtp_instance_new_with_options(
+-				session->endpoint->media.rtp.engine, sched, media_address, NULL,
+-				&options))) {
+-			ast_log(LOG_ERROR, "Unable to create RTP instance using RTP engine '%s' with port range %u-%u\n",
+-				session->endpoint->media.rtp.engine,
+-				session->endpoint->media.rtp.port_start,
+-				session->endpoint->media.rtp.port_end);
++	if (!options.port_start || !options.port_end) {
++		/* Both or neither: the global range */
++		options.port_start = options.port_end = 0;
++	}
++
++	/* Let supplements change the options, e.g. supply the sockets */
++	AST_LIST_TRAVERSE(&session->supplements, supplement, next) {
++		if (supplement->rtp_instance_options
++			&& supplement->rtp_instance_options(session, session_media, &options)) {
++			ast_log(LOG_ERROR, "Endpoint %s: a supplement refused to create an RTP instance\n",
++				ast_sorcery_object_get_id(session->endpoint));
+ 			return -1;
+ 		}
+-	} else {
+-		if (!(session_media->rtp = ast_rtp_instance_new(session->endpoint->media.rtp.engine, sched, media_address, NULL))) {
+-			ast_log(LOG_ERROR, "Unable to create RTP instance using RTP engine '%s'\n", session->endpoint->media.rtp.engine);
+-			return -1;
++	}
++
++	if (!(session_media->rtp = ast_rtp_instance_new_with_options(
++			session->endpoint->media.rtp.engine, sched, media_address, NULL,
++			&options))) {
++		if (options.port_start && options.port_end) {
++			ast_log(LOG_ERROR, "Unable to create RTP instance using RTP engine '%s' with port range %u-%u\n",
++				session->endpoint->media.rtp.engine, options.port_start, options.port_end);
++		} else {
++			ast_log(LOG_ERROR, "Unable to create RTP instance using RTP engine '%s'\n",
++				session->endpoint->media.rtp.engine);
+ 		}
++		return -1;
+ 	}
+ 
+ 	ast_rtp_instance_set_prop(session_media->rtp, AST_RTP_PROPERTY_NAT, session->endpoint->media.rtp.symmetric);
+diff --git a/res/res_rtp_asterisk.c b/res/res_rtp_asterisk.c
+index 8feb822..727a0b0 100644
+--- a/res/res_rtp_asterisk.c
++++ b/res/res_rtp_asterisk.c
+@@ -4204,11 +4204,41 @@ static int ice_create(struct ast_rtp_instance *instance, struct ast_sockaddr *ad
+ }
+ #endif
+ 
++/*!
++ * \brief A socket from the instance's socket callback, made non-blocking
++ *
++ * \param bind_addr The address the engine would bind
++ * \param[out] local On success, the socket's local address
++ *
++ * \retval -1 failure, with errno set
++ */
++static int socket_from_cb(ast_rtp_instance_socket_cb cb, void *cb_data,
++	enum ast_rtp_instance_socket_type type, const struct ast_sockaddr *bind_addr,
++	struct ast_sockaddr *local)
++{
++	int sock, err;
++
++	sock = cb(type, bind_addr, cb_data);
++	if (sock < 0) {
++		return -1;
++	}
++	if (ast_fd_set_flags(sock, O_NONBLOCK) || ast_getsockname(sock, local)) {
++		err = errno;
++		close(sock);
++		errno = err;
++		return -1;
++	}
++	return sock;
++}
++
+ /* Allocate an RTP transport with timer state safe for cleanup on failure. */
+ static int rtp_allocate_transport(struct ast_rtp_instance *instance, struct ast_rtp *rtp)
+ {
+-	int x, startplace, i, maxloops;
++	int x, startplace, i, maxloops, bound;
+ 	unsigned int port_start, port_end;
++	ast_rtp_instance_socket_cb socket_cb;
++	void *socket_data;
++	struct ast_sockaddr local;
+ 
+ #if defined(HAVE_OPENSSL) && (OPENSSL_VERSION_NUMBER >= 0x10001000L) && !defined(OPENSSL_NO_SRTP)
+ 	rtp->rekeyid = -1;
+@@ -4228,8 +4258,10 @@ static int rtp_allocate_transport(struct ast_rtp_instance *instance, struct ast_
+ 		port_end = rtpend;
+ 	}
+ 
+-	/* Create a new socket for us to listen on and use */
+-	if ((rtp->s = create_new_socket("RTP", &rtp->bind_address)) < 0) {
++	/* Create a new socket for us to listen on and use, unless the
++	 * instance's socket callback creates it for each port below */
++	socket_cb = ast_rtp_instance_get_socket_cb(instance, &socket_data);
++	if (!socket_cb && (rtp->s = create_new_socket("RTP", &rtp->bind_address)) < 0) {
+ 		ast_log(LOG_WARNING, "Failed to create a new socket for RTP instance '%p'\n", instance);
+ 		return -1;
+ 	}
+@@ -4245,9 +4277,19 @@ static int rtp_allocate_transport(struct ast_rtp_instance *instance, struct ast_
+ 	for (i = 0; i <= maxloops; i++) {
+ 		ast_sockaddr_set_port(&rtp->bind_address, x);
+ 		/* Try to bind, this will tell us whether the port is available or not */
+-		if (!ast_bind(rtp->s, &rtp->bind_address)) {
++		if (socket_cb) {
++			/* The callback's socket may be bound elsewhere: use its address */
++			rtp->s = socket_from_cb(socket_cb, socket_data,
++				AST_RTP_INSTANCE_SOCKET_RTP, &rtp->bind_address, &local);
++			bound = rtp->s >= 0;
++		} else {
++			bound = !ast_bind(rtp->s, &rtp->bind_address);
++			ast_sockaddr_copy(&local, &rtp->bind_address);
++		}
++		if (bound) {
++			x = ast_sockaddr_port(&local);
+ 			ast_debug_rtp(1, "(%p) RTP allocated port %d\n", instance, x);
+-			ast_rtp_instance_set_local_address(instance, &rtp->bind_address);
++			ast_rtp_instance_set_local_address(instance, &local);
+ 			ast_test_suite_event_notify("RTP_PORT_ALLOCATED", "Port: %d", x);
+ 			break;
+ 		}
+@@ -4260,11 +4302,18 @@ static int rtp_allocate_transport(struct ast_rtp_instance *instance, struct ast_
+ 		/* See if we ran out of ports or if the bind actually failed because of something other than the address being in use */
+ 		if (x == startplace || (errno != EADDRINUSE && errno != EACCES)) {
+ 			ast_log(LOG_ERROR, "Oh dear... we couldn't allocate a port for RTP instance '%p'\n", instance);
+-			close(rtp->s);
++			if (rtp->s > -1) {
++				close(rtp->s);
++			}
+ 			rtp->s = -1;
+ 			return -1;
+ 		}
+ 	}
++	if (rtp->s < 0) {
++		/* The callback's ports ran out without wrapping to startplace */
++		ast_log(LOG_ERROR, "Oh dear... we couldn't allocate a port for RTP instance '%p'\n", instance);
++		return -1;
++	}
+ 
+ #ifdef HAVE_PJPROJECT
+ 	/* Initialize synchronization aspects */
+@@ -4273,8 +4322,10 @@ static int rtp_allocate_transport(struct ast_rtp_instance *instance, struct ast_
+ 	generate_random_string(rtp->local_ufrag, sizeof(rtp->local_ufrag));
+ 	generate_random_string(rtp->local_passwd, sizeof(rtp->local_passwd));
+ 
+-	/* Create an ICE session for ICE negotiation */
+-	if (icesupport) {
++	/* Create an ICE session for ICE negotiation. Not with the socket
++	 * callback: ICE's host candidates and TURN would come from Asterisk's
++	 * own interfaces and sockets, not the callback's. */
++	if (icesupport && !socket_cb) {
+ 		rtp->ice_num_components = 2;
+ 		ast_debug_ice(2, "(%p) ICE creating session %s (%d)\n", instance,
+ 			ast_sockaddr_stringify(&rtp->bind_address), x);
+@@ -9157,6 +9208,8 @@ static void ast_rtp_prop_set(struct ast_rtp_instance *instance, enum ast_rtp_pro
+ 	if (property == AST_RTP_PROPERTY_RTCP) {
+ 		if (value) {
+ 			struct ast_sockaddr local_addr;
++			ast_rtp_instance_socket_cb socket_cb;
++			void *socket_data;
+ 
+ 			if (rtp->rtcp && rtp->rtcp->type == value) {
+ 				ast_debug_rtcp(1, "(%p) RTCP ignoring duplicate property\n", instance);
+@@ -9184,6 +9237,28 @@ static void ast_rtp_prop_set(struct ast_rtp_instance *instance, enum ast_rtp_pro
+ 					ast_sockaddr_port(&rtp->rtcp->us) + 1);
+ 			}
+ 
++			/* With the socket callback, the socket comes first: it may be
++			 * bound elsewhere, and its address is RTCP's */
++			socket_cb = NULL;
++			if (value == AST_RTP_INSTANCE_RTCP_STANDARD) {
++				socket_cb = ast_rtp_instance_get_socket_cb(instance, &socket_data);
++			}
++			if (socket_cb) {
++				struct ast_sockaddr requested;
++
++				ast_sockaddr_copy(&requested, &rtp->rtcp->us);
++				rtp->rtcp->s = socket_from_cb(socket_cb, socket_data,
++					AST_RTP_INSTANCE_SOCKET_RTCP, &requested, &rtp->rtcp->us);
++				if (rtp->rtcp->s < 0) {
++					ast_debug_rtcp(1, "(%p) RTCP socket callback failed: %s\n",
++						instance, strerror(errno));
++					ast_free(rtp->rtcp->local_addr_str);
++					ast_free(rtp->rtcp);
++					rtp->rtcp = NULL;
++					return;
++				}
++			}
++
+ 			ast_sockaddr_copy(&local_addr, &rtp->rtcp->us);
+ 			if (!ast_find_ourip(&local_addr, &rtp->rtcp->us, 0)) {
+ 				ast_sockaddr_set_port(&local_addr, ast_sockaddr_port(&rtp->rtcp->us));
+@@ -9195,6 +9270,9 @@ static void ast_rtp_prop_set(struct ast_rtp_instance *instance, enum ast_rtp_pro
+ 			ast_free(rtp->rtcp->local_addr_str);
+ 			rtp->rtcp->local_addr_str = ast_strdup(ast_sockaddr_stringify(&local_addr));
+ 			if (!rtp->rtcp->local_addr_str) {
++				if (socket_cb) {
++					close(rtp->rtcp->s);
++				}
+ 				ast_free(rtp->rtcp);
+ 				rtp->rtcp = NULL;
+ 				return;
+@@ -9204,23 +9282,26 @@ static void ast_rtp_prop_set(struct ast_rtp_instance *instance, enum ast_rtp_pro
+ 				/* We're either setting up RTCP from scratch or
+ 				 * switching from MUX. Either way, we won't have
+ 				 * a socket set up, and we need to set it up
++				 * (unless the socket callback did above)
+ 				 */
+-				if ((rtp->rtcp->s = create_new_socket("RTCP", &rtp->rtcp->us)) < 0) {
+-					ast_debug_rtcp(1, "(%p) RTCP failed to create a new socket\n", instance);
+-					ast_free(rtp->rtcp->local_addr_str);
+-					ast_free(rtp->rtcp);
+-					rtp->rtcp = NULL;
+-					return;
+-				}
++				if (!socket_cb) {
++					if ((rtp->rtcp->s = create_new_socket("RTCP", &rtp->rtcp->us)) < 0) {
++						ast_debug_rtcp(1, "(%p) RTCP failed to create a new socket\n", instance);
++						ast_free(rtp->rtcp->local_addr_str);
++						ast_free(rtp->rtcp);
++						rtp->rtcp = NULL;
++						return;
++					}
+ 
+-				/* Try to actually bind to the IP address and port we are going to use for RTCP, if this fails we have to bail out */
+-				if (ast_bind(rtp->rtcp->s, &rtp->rtcp->us)) {
+-					ast_debug_rtcp(1, "(%p) RTCP failed to setup RTP instance\n", instance);
+-					close(rtp->rtcp->s);
+-					ast_free(rtp->rtcp->local_addr_str);
+-					ast_free(rtp->rtcp);
+-					rtp->rtcp = NULL;
+-					return;
++					/* Try to actually bind to the IP address and port we are going to use for RTCP, if this fails we have to bail out */
++					if (ast_bind(rtp->rtcp->s, &rtp->rtcp->us)) {
++						ast_debug_rtcp(1, "(%p) RTCP failed to setup RTP instance\n", instance);
++						close(rtp->rtcp->s);
++						ast_free(rtp->rtcp->local_addr_str);
++						ast_free(rtp->rtcp);
++						rtp->rtcp = NULL;
++						return;
++					}
+ 				}
+ #ifdef HAVE_PJPROJECT
+ 				if (rtp->ice) {
+@@ -9347,9 +9428,12 @@ static void ast_rtp_remote_address_set(struct ast_rtp_instance *instance, struct
+ 	struct ast_rtp *rtp = ast_rtp_instance_get_data(instance);
+ 	struct ast_sockaddr local;
+ 	int index;
++	/* The socket callback's sockets have their own addresses, which routing
++	 * here (perhaps another network namespace) does not tell */
++	int own_addresses = ast_rtp_instance_get_socket_cb(instance, NULL) != NULL;
+ 
+ 	ast_rtp_instance_get_local_address(instance, &local);
+-	if (!ast_sockaddr_isnull(addr)) {
++	if (!ast_sockaddr_isnull(addr) && !own_addresses) {
+ 		/* Update the local RTP address with what is being used */
+ 		if (ast_ouraddrfor(addr, &local)) {
+ 			/* Failed to update our address so reuse old local address */
+@@ -9369,10 +9453,12 @@ static void ast_rtp_remote_address_set(struct ast_rtp_instance *instance, struct
+ 			/* Update the local RTCP address with what is being used */
+ 			ast_sockaddr_set_port(&local, ast_sockaddr_port(&local) + 1);
+ 		}
+-		ast_sockaddr_copy(&rtp->rtcp->us, &local);
++		if (!own_addresses) {
++			ast_sockaddr_copy(&rtp->rtcp->us, &local);
+ 
+-		ast_free(rtp->rtcp->local_addr_str);
+-		rtp->rtcp->local_addr_str = ast_strdup(ast_sockaddr_stringify(&local));
++			ast_free(rtp->rtcp->local_addr_str);
++			rtp->rtcp->local_addr_str = ast_strdup(ast_sockaddr_stringify(&local));
++		}
+ 	}
+ 
+ 	/* Update any bundled RTP instances */
+diff --git a/tests/test_res_rtp.c b/tests/test_res_rtp.c
+index 1fade34..f1c389b 100644
+--- a/tests/test_res_rtp.c
++++ b/tests/test_res_rtp.c
+@@ -36,8 +36,13 @@
+ #include "asterisk/rtp_engine.h"
+ #include "asterisk/data_buffer.h"
+ #include "asterisk/format_cache.h"
++#include "asterisk/netsock2.h"
+ #include <assert.h>
+ #include <sched.h>
++#include <fcntl.h>
++#include <unistd.h>
++#include <sys/socket.h>
++#include <sys/stat.h>
+ 
+ enum test_type {
+ 	TEST_TYPE_NONE = 0,	/* No special setup required */
+@@ -265,7 +270,7 @@ AST_TEST_DEFINE(rtp_port_exhaustion)
+ 	RAII_VAR(struct ast_rtp_instance *, occupied, NULL, ast_rtp_instance_destroy);
+ 	RAII_VAR(struct ast_rtp_instance *, instance, NULL, ast_rtp_instance_destroy);
+ 	struct ast_sockaddr address;
+-	struct ast_rtp_instance_options options;
++	struct ast_rtp_instance_options options = { 0, };
+ 
+ 	switch (cmd) {
+ 	case TEST_INIT:
+@@ -316,6 +321,223 @@ AST_TEST_DEFINE(rtp_port_exhaustion)
+ 	return AST_TEST_PASS;
+ }
+ 
++/*! \brief State of the test socket callback (an ao2 object) */
++struct socket_cb_state {
++	/*! Fail the first RTP call with this errno (0: do not) */
++	int fail_first_rtp;
++	/*! Fail every call with this errno (0: do not) */
++	int fail_all;
++	int rtp_calls;
++	int rtcp_calls;
++	int rtp_fd;
++	int rtcp_fd;
++	/*! The bind addresses the engine asked for */
++	struct ast_sockaddr rtp_bind[2];
++	struct ast_sockaddr rtcp_bind;
++};
++
++static int test_socket_cb(enum ast_rtp_instance_socket_type type,
++	const struct ast_sockaddr *bind_addr, void *data)
++{
++	struct socket_cb_state *state = data;
++	struct ast_sockaddr local;
++	int sock;
++
++	if (state->fail_all) {
++		errno = state->fail_all;
++		return -1;
++	}
++	if (type == AST_RTP_INSTANCE_SOCKET_RTP) {
++		if (state->rtp_calls < (int) ARRAY_LEN(state->rtp_bind)) {
++			ast_sockaddr_copy(&state->rtp_bind[state->rtp_calls], bind_addr);
++		}
++		if (state->rtp_calls++ == 0 && state->fail_first_rtp) {
++			errno = state->fail_first_rtp;
++			return -1;
++		}
++	} else {
++		state->rtcp_calls++;
++		ast_sockaddr_copy(&state->rtcp_bind, bind_addr);
++	}
++
++	/* Blocking, and not on the address asked for: the engine must cope */
++	sock = socket(AF_INET, SOCK_DGRAM, 0);
++	if (sock < 0) {
++		return -1;
++	}
++	ast_sockaddr_parse(&local, "127.0.0.1", 0);
++	if (ast_bind(sock, &local)) {
++		close(sock);
++		return -1;
++	}
++	if (type == AST_RTP_INSTANCE_SOCKET_RTP) {
++		state->rtp_fd = sock;
++	} else {
++		state->rtcp_fd = sock;
++	}
++	return sock;
++}
++
++AST_TEST_DEFINE(rtp_socket_callback)
++{
++	RAII_VAR(struct socket_cb_state *, state, NULL, ao2_cleanup);
++	struct ast_rtp_instance *instance;
++	struct ast_rtp_instance_options options = { 0, };
++	struct ast_sockaddr address, local, actual;
++	struct stat st;
++	ino_t rtp_ino = 0, rtcp_ino = 0;
++	int res = AST_TEST_FAIL;
++
++	switch (cmd) {
++	case TEST_INIT:
++		info->name = "rtp_socket_callback";
++		info->category = "/res/res_rtp/";
++		info->summary = "RTP and RTCP sockets from the instance's socket callback";
++		info->description =
++			"Create an RTP instance whose sockets come from a socket callback. "
++			"Verify that a busy port makes the engine try the next one, that the "
++			"engine uses the callback's sockets and their local addresses, that "
++			"RTCP asks the callback too, that the callback's data is held for the "
++			"instance's lifetime, and that a failing callback fails the instance.";
++		return AST_TEST_NOT_RUN;
++	case TEST_EXECUTE:
++		break;
++	}
++
++	state = ao2_alloc_options(sizeof(*state), NULL, AO2_ALLOC_OPT_LOCK_NOLOCK);
++	if (!state) {
++		return AST_TEST_FAIL;
++	}
++	state->fail_first_rtp = EADDRINUSE;
++	state->rtp_fd = state->rtcp_fd = -1;
++	options.socket_cb = test_socket_cb;
++	options.socket_data = state;
++
++	ast_sockaddr_parse(&address, "0.0.0.0", 0);
++	instance = ast_rtp_instance_new_with_options("asterisk", NULL, &address,
++		NULL, &options);
++	if (!instance) {
++		ast_test_status_update(test, "Unable to create an RTP instance with a socket callback\n");
++		return AST_TEST_FAIL;
++	}
++
++	if (state->rtp_calls != 2) {
++		ast_test_status_update(test, "Callback called %d times for RTP, expected 2 (one busy port)\n",
++			state->rtp_calls);
++		goto done;
++	}
++	if (ast_sockaddr_port(&state->rtp_bind[0]) == ast_sockaddr_port(&state->rtp_bind[1])) {
++		ast_test_status_update(test, "The engine did not try another port after EADDRINUSE\n");
++		goto done;
++	}
++	if (ast_rtp_instance_fd(instance, 0) != state->rtp_fd) {
++		ast_test_status_update(test, "The instance does not use the callback's RTP socket\n");
++		goto done;
++	}
++	if (!(fcntl(state->rtp_fd, F_GETFL) & O_NONBLOCK)) {
++		ast_test_status_update(test, "The callback's RTP socket was not made non-blocking\n");
++		goto done;
++	}
++	ast_rtp_instance_get_local_address(instance, &local);
++	if (ast_getsockname(state->rtp_fd, &actual) || ast_sockaddr_cmp(&local, &actual)) {
++		ast_test_status_update(test, "Local address %s is not the socket's\n",
++			ast_sockaddr_stringify(&local));
++		goto done;
++	}
++	if (ao2_ref(state, 0) != 2) {
++		ast_test_status_update(test, "The instance holds no reference to the callback's data\n");
++		goto done;
++	}
++
++	ast_rtp_instance_set_prop(instance, AST_RTP_PROPERTY_RTCP, AST_RTP_INSTANCE_RTCP_STANDARD);
++	if (state->rtcp_calls != 1 || ast_rtp_instance_fd(instance, 1) != state->rtcp_fd) {
++		ast_test_status_update(test, "RTCP did not use the callback's socket (%d calls)\n",
++			state->rtcp_calls);
++		goto done;
++	}
++	if (ast_sockaddr_port(&state->rtcp_bind) != ast_sockaddr_port(&local) + 1) {
++		ast_test_status_update(test, "RTCP was asked for port %d, expected the RTP port + 1\n",
++			ast_sockaddr_port(&state->rtcp_bind));
++		goto done;
++	}
++	if (!(fcntl(state->rtcp_fd, F_GETFL) & O_NONBLOCK)) {
++		ast_test_status_update(test, "The callback's RTCP socket was not made non-blocking\n");
++		goto done;
++	}
++	if (fstat(state->rtp_fd, &st)) {
++		goto done;
++	}
++	rtp_ino = st.st_ino;
++	if (fstat(state->rtcp_fd, &st)) {
++		goto done;
++	}
++	rtcp_ino = st.st_ino;
++
++	/* Setting the remote address keeps the sockets' local addresses */
++	ast_sockaddr_parse(&actual, "192.0.2.1:4000", 0);
++	ast_rtp_instance_set_remote_address(instance, &actual);
++	ast_rtp_instance_get_local_address(instance, &actual);
++	if (ast_sockaddr_cmp(&local, &actual)) {
++		ast_test_status_update(test, "The remote address changed the local address to %s\n",
++			ast_sockaddr_stringify(&actual));
++		goto done;
++	}
++
++	/* rtcp-mux uses the RTP socket: no new one */
++	ast_rtp_instance_set_prop(instance, AST_RTP_PROPERTY_RTCP, AST_RTP_INSTANCE_RTCP_MUX);
++	if (state->rtcp_calls != 1 || ast_rtp_instance_fd(instance, 1) != state->rtp_fd) {
++		ast_test_status_update(test, "rtcp-mux asked the callback or does not use the RTP socket\n");
++		goto done;
++	}
++	res = AST_TEST_PASS;
++
++done:
++	ast_rtp_instance_destroy(instance);
++	if (res != AST_TEST_PASS) {
++		return res;
++	}
++	/* The engine closed the callback's sockets (the fd numbers may be reused) */
++	if ((!fstat(state->rtp_fd, &st) && st.st_ino == rtp_ino)
++		|| (!fstat(state->rtcp_fd, &st) && st.st_ino == rtcp_ino)) {
++		ast_test_status_update(test, "The engine did not close the callback's sockets\n");
++		return AST_TEST_FAIL;
++	}
++	if (ao2_ref(state, 0) != 1) {
++		ast_test_status_update(test, "The destroyed instance still holds the callback's data\n");
++		return AST_TEST_FAIL;
++	}
++
++	/* An error other than a busy port stops at once */
++	state->fail_first_rtp = ENOMEM;
++	state->rtp_calls = 0;
++	instance = ast_rtp_instance_new_with_options("asterisk", NULL, &address,
++		NULL, &options);
++	if (instance || state->rtp_calls != 1) {
++		ast_test_status_update(test, "ENOMEM from the callback did not fail the instance at once (%d calls)\n",
++			state->rtp_calls);
++		if (instance) {
++			ast_rtp_instance_destroy(instance);
++		}
++		return AST_TEST_FAIL;
++	}
++
++	/* A callback that fails for good fails the instance, and lets go of the data */
++	state->fail_all = ENOMEM;
++	instance = ast_rtp_instance_new_with_options("asterisk", NULL, &address,
++		NULL, &options);
++	if (instance) {
++		ast_test_status_update(test, "An RTP instance was created although its socket callback failed\n");
++		ast_rtp_instance_destroy(instance);
++		return AST_TEST_FAIL;
++	}
++	if (ao2_ref(state, 0) != 1) {
++		ast_test_status_update(test, "A failed instance still holds the callback's data\n");
++		return AST_TEST_FAIL;
++	}
++
++	return AST_TEST_PASS;
++}
++
+ AST_TEST_DEFINE(nack_no_packet_loss)
+ {
+ 	RAII_VAR(struct ast_rtp_instance *, instance1, NULL, ast_rtp_instance_destroy);
+@@ -944,6 +1166,7 @@ cleanup:
+ static int unload_module(void)
+ {
+ 	AST_TEST_UNREGISTER(rtp_port_exhaustion);
++	AST_TEST_UNREGISTER(rtp_socket_callback);
+ 	AST_TEST_UNREGISTER(payload_merge_preserves_preferences);
+ 	AST_TEST_UNREGISTER(symmetric_rtp_stopped);
+ 	AST_TEST_UNREGISTER(payload_merge_abandoned_offer);
+@@ -962,6 +1185,7 @@ static int unload_module(void)
+ static int load_module(void)
+ {
+ 	AST_TEST_REGISTER(rtp_port_exhaustion);
++	AST_TEST_REGISTER(rtp_socket_callback);
+ 	AST_TEST_REGISTER(nack_no_packet_loss);
+ 	AST_TEST_REGISTER(nack_nominal);
+ 	AST_TEST_REGISTER(nack_overflow);
+-- 
+2.47.3
+
