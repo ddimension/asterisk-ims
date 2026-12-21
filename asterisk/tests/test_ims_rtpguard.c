@@ -10,21 +10,26 @@
  * its RTP and RTCP sockets are replaced (dup2) by sockets in a netns of
  * their own, as res_pjsip_ims does with the line's netns. Then the remote
  * address is set (after the swap, as in a call), a frame written must
- * arrive at a peer in that netns (it does not exist in Asterisk's), and a
- * packet from the peer must come out of ast_rtp_instance_read(). The fd
- * numbers must not change. Fails when Asterisk opens or replaces sockets
+ * arrive at a peer in that netns (it does not exist in Asterisk's), a
+ * packet from the peer must come out of ast_rtp_instance_read(), and
+ * Asterisk's RTCP report must arrive at the peer's RTCP port (rtp.conf:
+ * rtcpinterval = 500). The fd numbers must not change. Fails when Asterisk opens or replaces sockets
  * other than at instance creation, or stops using ast_rtp_instance_fd()'s.
  *
  * `ims rtpguard sip`: a session supplement at res_pjsip_ims' priority
  * records, for every outgoing request and response with SDP, whether every
  * audio stream has its RTP instance and both sockets then (the swap is done
- * there). `ims rtpguard sip` prints the counts; CI places a call from
- * Asterisk to itself (offer in the INVITE, answer in the 200).
+ * there), and remembers each instance (with a reference) and the sockets
+ * (device, inode) then behind its fds. `ims rtpguard sip` prints the counts
+ * and how many remembered instances still have those sockets: CI places a
+ * call from Asterisk to itself (offer in the INVITE, answer in the 200) and
+ * asks during the call, after the answer, and once more after the hangup.
  */
 
 #include <asterisk.h>
 
 #include <errno.h>
+#include <stdarg.h>
 #include <fcntl.h>
 #include <arpa/inet.h>
 #include <net/if.h>
@@ -35,6 +40,7 @@
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include <pjsip.h>
@@ -55,6 +61,7 @@
 struct ns_socks {
 	int port;               /* in: the RTP port Asterisk bound */
 	int rtp, rtcp, peer;    /* out: in the new netns, on 127.0.0.1 */
+	int peer_rtcp;          /* out: the peer's RTCP port, 40001 */
 	char err[128];
 };
 
@@ -95,7 +102,8 @@ static void *ns_thread(void *data)
 	n->rtp = bind_lo(n->port);
 	n->rtcp = bind_lo(n->port + 1);
 	n->peer = bind_lo(40000);
-	if (n->rtp < 0 || n->rtcp < 0 || n->peer < 0)
+	n->peer_rtcp = bind_lo(40001);
+	if (n->rtp < 0 || n->rtcp < 0 || n->peer < 0 || n->peer_rtcp < 0)
 		snprintf(n->err, sizeof(n->err), "bind in the netns: %s", strerror(errno));
 	return NULL;
 }
@@ -142,7 +150,7 @@ static char *cli_swap(struct ast_cli_entry *e, int cmd, struct ast_cli_args *a)
 	struct ast_sched_context *sched = NULL;
 	struct ast_rtp_instance *rtp = NULL;
 	struct ast_sockaddr bind_any, remote;
-	struct ns_socks n = { .rtp = -1, .rtcp = -1, .peer = -1 };
+	struct ns_socks n = { .rtp = -1, .rtcp = -1, .peer = -1, .peer_rtcp = -1 };
 	pthread_t th;
 	int fd0, fd1, port, i, got = 0;
 	char addr[64];
@@ -261,6 +269,24 @@ static char *cli_swap(struct ast_cli_entry *e, int cmd, struct ast_cli_args *a)
 	if (!got)
 		FAIL("no voice frame read from the netns socket");
 	ast_cli(a->fd, "ok   read: RTP in through the netns socket\n");
+
+	/* 6. RTCP goes out of the swapped RTCP socket: the report is scheduled
+	 * with the first frame written, every rtcpinterval (500 ms in CI) */
+	got = 0;
+	for (i = 0; i < 30 && !got; i++) {
+		struct pollfd p = { .fd = n.peer_rtcp, .events = POLLIN };
+
+		if (poll(&p, 1, 100) == 1) {
+			ssize_t r = recv(n.peer_rtcp, pkt, sizeof(pkt), 0);
+
+			/* SR 200 or RR 201, from the netns' RTCP port */
+			if (r >= 8 && (pkt[0] & 0xc0) == 0x80 && (pkt[1] == 200 || pkt[1] == 201))
+				got = 1;
+		}
+	}
+	if (!got)
+		FAIL("no RTCP report out of the netns RTCP socket within 3 s");
+	ast_cli(a->fd, "ok   RTCP out of the netns RTCP socket\n");
 	ast_cli(a->fd, "PASS swap\n");
 
 out:
@@ -270,8 +296,13 @@ out:
 		close(n.rtcp);
 	if (n.peer >= 0)
 		close(n.peer);
-	if (rtp)
+	if (n.peer_rtcp >= 0)
+		close(n.peer_rtcp);
+	if (rtp) {
+		/* cancels the RTCP schedule, which holds a reference */
+		ast_rtp_instance_stop(rtp);
 		ast_rtp_instance_destroy(rtp);
+	}
 	if (sched)
 		ast_sched_context_destroy(sched);
 	return CLI_SUCCESS;
@@ -282,6 +313,65 @@ out:
 static int sip_sdp, sip_bad;
 static char sip_why[256];
 
+/* the RTP instances whose SDP went out, with a reference (so their address
+ * is not reused), and the sockets (device, inode) then behind their fds */
+struct seen {
+	struct ast_rtp_instance *rtp;
+	dev_t dev[2];
+	ino_t ino[2];
+};
+static struct seen seen[16];
+static int seen_n;
+/* seen[], sip_sdp, sip_bad, sip_why: the sessions' serializers run at once */
+AST_MUTEX_DEFINE_STATIC(seen_lock);
+
+static void bad(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+static void bad(const char *fmt, ...)
+{
+	va_list ap;
+
+	/* seen_lock held */
+	sip_bad++;
+	va_start(ap, fmt);
+	vsnprintf(sip_why, sizeof(sip_why), fmt, ap);
+	va_end(ap);
+}
+
+static int fd_id(int fd, dev_t *dev, ino_t *ino)
+{
+	struct stat st;
+
+	if (fd < 0 || fstat(fd, &st))
+		return -1;
+	*dev = st.st_dev;
+	*ino = st.st_ino;
+	return 0;
+}
+
+/* seen_lock held */
+static void remember(struct ast_rtp_instance *rtp, const char *what)
+{
+	struct seen e = { .rtp = rtp };
+	int i, k;
+
+	for (k = 0; k < 2; k++)
+		if (fd_id(ast_rtp_instance_fd(rtp, k), &e.dev[k], &e.ino[k])) {
+			bad("%s: fstat of the %s fd failed", what, k ? "RTCP" : "RTP");
+			return;
+		}
+	for (i = 0; i < seen_n && seen[i].rtp != rtp; i++)
+		;
+	if (i == seen_n) {
+		if (i == (int)ARRAY_LEN(seen))
+			return;
+		ao2_ref(rtp, +1);
+		seen_n++;
+	}
+	/* a second SDP of the same instance (the reference is kept) */
+	seen[i] = e;
+}
+
+/* seen_lock held */
 static void check_state(struct ast_sip_session_media_state *ms, const char *what, int *audio)
 {
 	size_t i;
@@ -294,14 +384,13 @@ static void check_state(struct ast_sip_session_media_state *ms, const char *what
 		if (!sm || sm->type != AST_MEDIA_TYPE_AUDIO)
 			continue;
 		(*audio)++;
-		if (!sm->rtp) {
-			sip_bad++;
-			snprintf(sip_why, sizeof(sip_why), "%s: audio stream without RTP instance", what);
-		} else if (ast_rtp_instance_fd(sm->rtp, 0) < 0 || ast_rtp_instance_fd(sm->rtp, 1) < 0) {
-			sip_bad++;
-			snprintf(sip_why, sizeof(sip_why), "%s: RTP fd %d, RTCP fd %d", what,
+		if (!sm->rtp)
+			bad("%s: audio stream without RTP instance", what);
+		else if (ast_rtp_instance_fd(sm->rtp, 0) < 0 || ast_rtp_instance_fd(sm->rtp, 1) < 0)
+			bad("%s: RTP fd %d, RTCP fd %d", what,
 				ast_rtp_instance_fd(sm->rtp, 0), ast_rtp_instance_fd(sm->rtp, 1));
-		}
+		else
+			remember(sm->rtp, what);
 	}
 }
 
@@ -312,13 +401,13 @@ static void sdp_out(struct ast_sip_session *session, pjsip_tx_data *tdata)
 
 	if (!tdata->msg->body)
 		return;
+	ast_mutex_lock(&seen_lock);
 	sip_sdp++;
 	check_state(session->pending_media_state, what, &audio);
 	check_state(session->active_media_state, what, &audio);
-	if (!audio) {
-		sip_bad++;
-		snprintf(sip_why, sizeof(sip_why), "%s: SDP but no audio stream in the session", what);
-	}
+	if (!audio)
+		bad("%s: SDP but no audio stream in the session", what);
+	ast_mutex_unlock(&seen_lock);
 }
 
 static void sdp_out_req(struct ast_sip_session *session, pjsip_tx_data *tdata)
@@ -332,18 +421,39 @@ static struct ast_sip_session_supplement guard_supplement = {
 	.outgoing_response = sdp_out,
 };
 
+/* every instance remembered: does it still have the sockets it had when
+ * its SDP went out? CI asks during the call, after the answer */
 static char *cli_sip(struct ast_cli_entry *e, int cmd, struct ast_cli_args *a)
 {
+	dev_t dev;
+	ino_t ino;
+	int i, k, kept = 0;
+
 	switch (cmd) {
 	case CLI_INIT:
 		e->command = "ims rtpguard sip";
 		e->usage = "Usage: ims rtpguard sip\n"
-			"       Outgoing SDP seen, and whether RTP was set up by then.\n";
+			"       Outgoing SDP seen, whether RTP was set up by then, and how many\n"
+			"       RTP instances still have the sockets they had then.\n";
 		return NULL;
 	case CLI_GENERATE:
 		return NULL;
 	}
-	ast_cli(a->fd, "sdp %d bad %d%s%s\n", sip_sdp, sip_bad, sip_bad ? " " : "", sip_bad ? sip_why : "");
+	ast_mutex_lock(&seen_lock);
+	for (i = 0; i < seen_n; i++) {
+		for (k = 0; k < 2; k++)
+			if (fd_id(ast_rtp_instance_fd(seen[i].rtp, k), &dev, &ino)
+			    || dev != seen[i].dev[k] || ino != seen[i].ino[k])
+				break;
+		if (k == 2)
+			kept++;
+		else
+			bad("%s socket of an RTP instance reopened since its SDP went out",
+				k ? "RTCP" : "RTP");
+	}
+	ast_cli(a->fd, "sdp %d bad %d kept %d%s%s\n", sip_sdp, sip_bad, kept,
+		sip_bad ? " " : "", sip_bad ? sip_why : "");
+	ast_mutex_unlock(&seen_lock);
 	return CLI_SUCCESS;
 }
 
@@ -361,8 +471,15 @@ static int load_module(void)
 
 static int unload_module(void)
 {
+	int i;
+
 	ast_cli_unregister_multiple(cli, ARRAY_LEN(cli));
 	ast_sip_session_unregister_supplement(&guard_supplement);
+	ast_mutex_lock(&seen_lock);
+	for (i = 0; i < seen_n; i++)
+		ao2_ref(seen[i].rtp, -1);
+	seen_n = 0;
+	ast_mutex_unlock(&seen_lock);
 	return 0;
 }
 

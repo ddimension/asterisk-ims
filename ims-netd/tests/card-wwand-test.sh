@@ -23,8 +23,11 @@ check() { # rc message
 	if [ "$1" = 0 ]; then echo "ok   $2"; else echo "FAIL $2"; fail=1; fi
 }
 
+# the SAN matches the URL's 127.0.0.1: without a pin, only the CA check can
+# refuse it, so the no-pin test fails if VERIFYPEER is ever dropped
 openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 2 \
-	-subj /CN=router.test -keyout "$work/key.pem" -out "$work/cert.pem" 2>/dev/null
+	-subj /CN=router.test -addext subjectAltName=IP:127.0.0.1 \
+	-keyout "$work/key.pem" -out "$work/cert.pem" 2>/dev/null
 fp=$(openssl x509 -in "$work/cert.pem" -noout -fingerprint -sha256 | sed 's/.*=//')
 # a second certificate: its fingerprint must be refused
 openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 2 \
@@ -133,7 +136,7 @@ rc=0; out=$(c identity nopin 2>&1) && rc=1
 [ "$out" = "ERR transport" ] || rc=1
 # not trusted, or (a build chroot without ca-certificates) no CA store at all
 grep -qE "certificate is not trusted|no CA store on this host" "$work/netd.log" || rc=1
-check $rc "without a pin a self-signed certificate is refused (CA store, host name)"
+check $rc "without a pin a self-signed certificate is refused (CA store; its SAN matches)"
 
 # an empty pin is a mistake, not the CA check
 printf '[general]\nsocket = %s/run/ctl2\ntunnel = no\n[l]\ncard = wwand:https://127.0.0.1:%s/ubus#modem=wwmodem1\ntls_sha256 =\nusername = asterisk\npassword_file = %s/line.secret\n' \

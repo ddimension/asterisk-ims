@@ -229,7 +229,7 @@ debian_repository.
 - No raw `wwand modem_apdu` access (decided 2026-12-19): the cards are
   reached through `wwand-simauth` only, rpcd logins `asterisk` with the
   ACL `wwand-simauth`, passwords in sesa (CLAUDE.md), certificates pinned.
-- Live: the 3CX host (root@3cx.kalnet.hooya.de), production. line1 = the
+- Live: the 3CX host (production). line1 = the
   Telekom DE SIM of the NR7101 (192.168.5.202, wwmodem0), for good
   (wwand-ims-sipd there disabled). Vodafone DE on the Chateau's RG650E
   (wwmodem0, eUICC profile) was line0 from 2026-12-19 to 2026-12-20; the
@@ -258,4 +258,5 @@ debian_repository.
   netns of its own and sends and receives through them, and checks in a
   call to itself that the RTP instances exist when the SDP goes out.
 - The pjproject TCP hook: its shape is settled and tested (0.9,
-  `patches/pjproject/`); whether upstream would take it is still open.
+  `patches/pjproject/`); submitted upstream as pjsip/pjproject#5588
+  (2026-12-20, CLA signed), waiting for the maintainers' review.

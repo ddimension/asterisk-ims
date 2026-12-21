@@ -8,13 +8,10 @@ callback has no `local_addr` argument. Once upstream has it and Asterisk
 bundles that version, 9998 goes and res_pjsip_ims' `tcp_sock_create`
 takes the upstream signature.
 
-Before opening it:
-
-- The CLA (cla-assistant on the PR) has to be signed by the author.
-- `git commit --amend -s` if a Signed-off-by is wanted (recent merged PRs
-  carry one; not required by any document found).
-- Fork pjsip/pjproject, push the commit to a branch, open the PR against
-  `master`.
+Submitted 2026-12-20 as https://github.com/pjsip/pjproject/pull/5588
+(branch `tcp-sock-create` of ddimension/pjproject); the CLA is signed
+(license/cla green). Open: the maintainers' review. Changes they ask for go
+in as new commits on that branch.
 
 Checked (2026-12-20, Debian trixie, gcc 14): `make` without warnings in the
 changed files; `pjsip-test transport_tcp_test` passes with the new

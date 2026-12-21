@@ -21,7 +21,9 @@ v=$(dpkg-query -W -f '${Version}' asterisk-dev-pjproject)
 apt-get update -qq
 export DEBIAN_FRONTEND=noninteractive
 if ! apt-get install -y -qq --no-install-recommends "asterisk=$v" "asterisk-modules=$v" >/dev/null; then
-	echo "rtp-guard: Asterisk $v no longer in the repository, taking the current one"
+	# the packages are still built against the image's headers: say so
+	# where it is seen (the run's summary), the image wants a rebuild
+	echo "::warning title=rtp-guard::Asterisk $v is no longer in the repository; guarding the current one, but the packages are built against the image's $v headers. Rebuild the build image."
 	apt-get install -y -qq --no-install-recommends asterisk asterisk-modules asterisk-dev asterisk-dev-pjproject >/dev/null
 fi
 cmake -S "$src" -B "$d/build" -DIMS_WERROR=ON >/dev/null
@@ -43,11 +45,17 @@ ax "module show like rtpguard" | grep -q test_ims_rtpguard || fail "test_ims_rtp
 out=$(ax "ims rtpguard swap"); echo "$out"
 echo "$out" | grep -q "^PASS swap" || fail "swap"
 
-ax "channel originate PJSIP/answer@out application Wait 2" || true
-sleep 6
-out=$(ax "ims rtpguard sip"); echo "sip: $out"
-# the INVITE's offer and the 200's answer at least, none bad
-echo "$out" | awk '{ exit !($2 >= 2 && $4 == 0) }' || fail "sip: $out"
+# the callee answers and waits 3 s; ask 1.5 s into the call: both sides'
+# RTP instances (caller: offer, callee: answer) must still have the
+# sockets they had when their SDP went out, none bad
+ax "channel originate PJSIP/answer@out application Wait 3" || true
+sleep 1.5
+out=$(ax "ims rtpguard sip"); echo "sip (in the call): $out"
+echo "$out" | awk 'NR == 1 && $5 == "kept" { ok = $2 >= 2 && $4 == 0 && $6 >= 2 } END { exit !ok }' || fail "sip: $out"
+# after the hangup: still nothing bad (a later SDP, a reopened socket)
+sleep 4
+out=$(ax "ims rtpguard sip"); echo "sip (after the call): $out"
+echo "$out" | awk 'NR == 1 && $5 == "kept" { ok = $2 >= 2 && $4 == 0 } END { exit !ok }' || fail "sip: $out"
 echo "PASS sip"
 
 ax "core stop now" >/dev/null 2>&1 || true
