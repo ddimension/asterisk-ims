@@ -259,4 +259,5 @@ debian_repository.
   call to itself that the RTP instances exist when the SDP goes out.
 - The pjproject TCP hook: its shape is settled and tested (0.9,
   `patches/pjproject/`); submitted upstream as pjsip/pjproject#5588
-  (2026-12-20, CLA signed), waiting for the maintainers' review.
+  (2026-12-20, CLA signed); reviewed 2026-12-21, the two optional
+  points worked in (8328ec8), waiting for the merge.

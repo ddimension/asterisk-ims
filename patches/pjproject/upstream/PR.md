@@ -10,8 +10,14 @@ takes the upstream signature.
 
 Submitted 2026-12-20 as https://github.com/pjsip/pjproject/pull/5588
 (branch `tcp-sock-create` of ddimension/pjproject); the CLA is signed
-(license/cla green). Open: the maintainers' review. Changes they ask for go
-in as new commits on that branch.
+(license/cla green).
+
+Review 2026-12-21 (nanangizz): it builds and the test covers the hunks,
+and the lock question is settled (the callback stays under the transport
+manager's lock). Two optional points: document socket ownership and that
+QoS/sockopts apply after bind, and the restart and failure paths were not
+tested. Both are in `0002-…` (8328ec8, the suggested test unchanged;
+`transport_tcp_test` passes), and the PR has a reply. Open: merge.
 
 Checked (2026-12-20, Debian trixie, gcc 14): `make` without warnings in the
 changed files; `pjsip-test transport_tcp_test` passes with the new
