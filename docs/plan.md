@@ -260,7 +260,8 @@ debian_repository.
 - The pjproject TCP hook: its shape is settled and tested (0.9,
   `patches/pjproject/`); submitted upstream as pjsip/pjproject#5588
   (2026-12-20, CLA signed); reviewed 2026-12-21, the two optional
-  points worked in (8328ec8), waiting for the merge.
+  points worked in (8328ec8), merged 2026-12-22 (432b82ce); 9998 stays
+  until Asterisk bundles a pjproject release with it.
 - An RTP socket callback in Asterisk, to replace the swap: submitted as
   asterisk/asterisk#2426 (2026-12-21, `patches/asterisk/upstream/`),
   closed the same day by a maintainer ("not accept this change at this

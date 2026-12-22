@@ -17,7 +17,9 @@ and the lock question is settled (the callback stays under the transport
 manager's lock). Two optional points: document socket ownership and that
 QoS/sockopts apply after bind, and the restart and failure paths were not
 tested. Both are in `0002-…` (8328ec8, the suggested test unchanged;
-`transport_tcp_test` passes), and the PR has a reply. Open: merge.
+`transport_tcp_test` passes), and the PR has a reply. Merged 2026-12-22 by nanangizz as
+432b82ce (squashed, same content as 8328ec8). It ships with the next
+pjproject release; until Asterisk bundles that, 9998 stays.
 
 Checked (2026-12-20, Debian trixie, gcc 14): `make` without warnings in the
 changed files; `pjsip-test transport_tcp_test` passes with the new
