@@ -10,6 +10,13 @@ Files: strongswan/*
 Copyright: 2026 André Valentin <avalentin@marcant.net>
 License: GPL-2.0-or-later
 
+Files: strongswan/ims_pcscf/*
+Copyright: 2026 André Valentin <avalentin@marcant.net>
+ 2016 Tobias Brunner
+ secunet Security Networks AG
+Comment: the request logic follows strongSwan's p-cscf plugin
+License: GPL-2.0-or-later
+
 Files: swsrc/*
 Copyright: 2004-2025 the strongSwan authors (see swsrc/debian/copyright)
 License: GPL-2.0-or-later
