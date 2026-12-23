@@ -11,5 +11,7 @@
   /run/strongswan-ims/** rw,
 
   # ext-aka: the AKA through ims-netd's control socket
+  # (root, but not in /run/ims-netd's group: 0750 ims-netd:asterisk)
+  capability dac_read_search,
   /usr/sbin/ims-netctl   rix,
   /run/ims-netd/ctl      rw,

@@ -1,3 +1,12 @@
+asterisk-ims (0.4.3+sw6.0.1.6.deb13u9-0~av1) trixie; urgency=medium
+
+  * strongswan-ims-plugins: the AppArmor rules allow ims-netctl
+    dac_read_search, to reach ims-netd's control socket in /run/ims-netd
+    (0750, not root's group); it worked through dac_override, with an
+    audit line per AKA under an enforcing profile.
+
+ -- André Valentin <avalentin@marcant.net>  Wed, 23 Dec 2026 19:30:00 +0100
+
 asterisk-ims (0.4.2+sw6.0.1.6.deb13u9-0~av1) trixie; urgency=medium
 
   * asterisk-ims: the lines de-REGISTER when Asterisk shuts down. Its
