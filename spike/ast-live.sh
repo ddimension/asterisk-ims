@@ -2,7 +2,8 @@
 # SPDX-License-Identifier: GPL-2.0-only
 # Live test of res_pjsip_ims: charon, ims-netd and Asterisk (with the
 # module of the local build) in one privileged container, the SIM in a
-# router with wwand.simauth (ast-live/ims-netd.conf).
+# router with wwand.simauth (ast-live/ims-netd.conf: set the router's
+# address and certificate fingerprint there first).
 #
 #   ast-live.sh up        start the container (the password: see below)
 #   ast-live.sh start     charon, ims-netd, Asterisk inside
@@ -10,7 +11,7 @@
 #   ast-live.sh down      remove the container (the tunnel goes down)
 #
 # The rpcd password is not handled here: copy it into the running
-# container as /run/creds/line0 (a tmpfs), e.g. through sesa.
+# container as /run/creds/line0 (a tmpfs), e.g. from a secret store.
 set -eu
 
 here=$(cd "$(dirname "$0")/.." && pwd)

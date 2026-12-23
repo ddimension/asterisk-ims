@@ -1,7 +1,5 @@
 # asterisk-ims — plan
 
-_Agreed with the user on 2026-12-19._
-
 asterisk-ims makes the phone number of a SIM card an Asterisk line. An IMS UE
 of our own registers the SIM's identity with the operator's IMS over
 **VoWiFi** (ePDG, IKEv2 + EAP-AKA). Calls run as an ordinary PJSIP endpoint
@@ -112,8 +110,8 @@ aka(rand, autn)     -> { res, ck, ik } | { auts }
 | `rsim:<spec>` | `rsim-card <spec>` as a child process, its JSON line protocol (`power_up`, `tpdu`, `status`). Our USIM layer: SELECT ADF USIM, EF_ICCID, EF_IMSI, EF_AD, AUTHENTICATE, T=0 61xx/6Cxx | yes: the line owns the card |
 
 `wwand.simauth` on the router (wwand core main 1d90cfc lets a plugin
-publish its own ubus object; built by the wwand session, interface agreed
-2026-12-19, first tests on the J3455/RM500Q). It is cut down to what pure
+publish its own ubus object; built in wwand, interface agreed
+2026-12-19, first tests on an RM500Q). It is cut down to what pure
 VoWiFi needs (checked against wwand-ims' VoWiFi on Telekom DE, 2026-11-21).
 
 | Method | Returns | Errors |
@@ -190,20 +188,19 @@ A status command shows each effective value with the layer it comes from.
 
 | Phase | Content | Done when |
 |---|---|---|
-| 0 spike (**done** 2026-12-19, docs/spike.md) | x-netns XFRM interface on the trixie kernel; card access to the Chateau's GDSP SIM over ubus/HTTPS; strongSwan with ext-aka/epdg-idr against Debian's strongSwan; a tunnel to the ePDG in a line netns; P-CSCF and inner address; a REGISTER from inside the netns up to the 401 | the 401 with Security-Server arrives in the netns |
+| 0 spike (**done** 2026-12-19, docs/spike.md) | x-netns XFRM interface on the trixie kernel; card access to router A's GDSP SIM over ubus/HTTPS; strongSwan with ext-aka/epdg-idr against Debian's strongSwan; a tunnel to the ePDG in a line netns; P-CSCF and inner address; a REGISTER from inside the netns up to the 401 | the 401 with Security-Server arrives in the netns |
 | 1 (**done** 2026-12-19) | `ims-netd` (card, tunnel, netns, sec-agree, fd passing: **done** with phase 0), `res_pjsip_ims` REGISTER with IMS-AKA and sec-agree, reg-event, status on the CLI and over AMI. A refresh needs a second set of client ports (TS 33.203 7.4: port_us, port_ps stay, port_uc and port_pc are new; ims-netd answers `ERR conflict` otherwise): res_pjsip_ims alternates port_uc between two values (5062/5066) with port_us 5064 fixed. Asterisk reaches the socket through `[general] group = asterisk` (all but `aka`) | registered, refreshed, re-registered after a tunnel loss |
 | 2 (**done** 2026-12-19, docs/spike.md "Phase 1 and 2") | calls MO/MT: 100rel/PRACK, DTMF (RFC 4733), the RTP sockets in the line's netns (no engine of its own: res_pjsip_ims swaps them when the first SDP goes out, section 0.10's dup2), the pjproject TCP hook (asterisk-debian 9998). Preconditions and hold: not needed by Vodafone DE so far | calls both ways with AMR-WB |
-| 3 (**done** 2026-12-19; two lines live on the 3CX host 2026-12-19 to 2026-12-20, calls between them) | robustness (restarts of Asterisk, charon, ims-netd; re-auth: reg event `shortened`; network de-registration; P-CSCF failover, Retry-After), the carrier options in layers (section 4, `ims show config`, `ims-netctl config`), `rsim:` backend (tested against a stand-in rsim-card), CLIR, preconditions for MT (RFC 3312), b=AS/ptime/maxptime | |
-| 4 (**done** 2026-12-19, 0.4.0 on 2026-12-20) | Debian packages, CI (with the RTP swap guard, `.github/ci/rtp-guard.sh`), APT repository; then video (IR.94), SMS over IP (sending on, receiving off by default), ims-netd as its own user | in ddimension/debian_repository, live on the 3CX host |
+| 3 (**done** 2026-12-19; two lines live on the production host 2026-12-19 to 2026-12-20, calls between them) | robustness (restarts of Asterisk, charon, ims-netd; re-auth: reg event `shortened`; network de-registration; P-CSCF failover, Retry-After), the carrier options in layers (section 4, `ims show config`, `ims-netctl config`), `rsim:` backend (tested against a stand-in rsim-card), CLIR, preconditions for MT (RFC 3312), b=AS/ptime/maxptime | |
+| 4 (**done** 2026-12-19, 0.4.0 on 2026-12-20) | Debian packages, CI (with the RTP swap guard, `.github/ci/rtp-guard.sh`), APT repository; then video (IR.94), SMS over IP (sending on, receiving off by default), ims-netd as its own user | in ddimension/debian_repository, live on the production host |
 
 ## 6. Work outside this repository
 
-Assigned to the wwand session on 2026-12-19; the user settles the details
-there.
+Done in the wwand project (from 2026-12-19).
 
 | Where | What |
 |---|---|
-| wwand | `wwand-simauth`, a plugin of its own (AT, MBIM, QMI over core `sim.uc`'s APDU path): `list`, `identity`, `aka` and the `changed` event of section 4, no raw APDUs, no keys in the log. In progress; on the Chateau (wwand pre14) only after an upgrade, which the user decides |
+| wwand | `wwand-simauth`, a plugin of its own (AT, MBIM, QMI over core `sim.uc`'s APDU path): `list`, `identity`, `aka` and the `changed` event of section 4, no raw APDUs, no keys in the log. In progress; on router A (wwand pre14) only after an upgrade |
 | wwand core | plugins may register their own ubus object: done (main 1d90cfc) |
 | wwand-rsim | `rsim-card` as a Debian package: **done** (0.1.1+p28-0~av1, amd64/trixie, in ddimension.github.io/debian_repository, all reader backends; new releases imported every 6 h; pcscd recommended) |
 | asterisk-debian | the pjproject socket-factory hook for TCP (patch 9998, under `third-party/pjproject/patches/`); pjproject headers in `asterisk-dev-pjproject` (pkg-config `asterisk-pjproject`), so that an out-of-tree module can use pjsip: **done** in av2 |
@@ -228,17 +225,14 @@ debian_repository.
   builds only under /vol/release/asterisk-ims.
 - No raw `wwand modem_apdu` access (decided 2026-12-19): the cards are
   reached through `wwand-simauth` only, rpcd logins `asterisk` with the
-  ACL `wwand-simauth`, passwords in sesa (CLAUDE.md), certificates pinned.
-- Live: the 3CX host (production). line1 = the
-  Telekom DE SIM of the NR7101 (192.168.5.202, wwmodem0), for good
-  (wwand-ims-sipd there disabled). Vodafone DE on the Chateau's RG650E
-  (wwmodem0, eUICC profile) was line0 from 2026-12-19 to 2026-12-20; the
-  Chateau is the internet fallback again (slot 1, Telekom), line0 is out
-  (its config kept in /root/ims-line0-off-20261220 on the host), the
-  Chateau's `simauth_user asterisk` and rpcd login stay for later tests,
-  only with the user's go.
+  ACL `wwand-simauth`, passwords in a secret store, certificates pinned.
+- Live: a production host. line1 = a Telekom DE SIM in router B
+  (wwmodem0), for good (wwand-ims-sipd there disabled). Vodafone DE on
+  router A's RG650E (wwmodem0, eUICC profile) was line0 from 2026-12-19
+  to 2026-12-20; router A is an internet fallback again, so line0 is out;
+  its `simauth_user asterisk` and rpcd login stay for later tests.
 - Without a second line there is no call between own lines: an incoming
-  test call from outside rings the real 3CX phones.
+  test call from outside rings the real phones.
 - The GDSP SIM (901/28) of the first spike has no public ePDG (its 3GPP
   name resolves to 127.0.0.1).
 - The `rsim:` backend is tested against a stand-in rsim-card

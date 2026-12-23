@@ -1,9 +1,12 @@
 #!/bin/sh
 # SPDX-License-Identifier: GPL-2.0-only
 # The live spike: a VoWiFi tunnel from this host to the SIM's home ePDG,
-# the SIM in a router running wwand.simauth (the Chateau, E392).
+# the SIM in a router running wwand.simauth (router A, E392).
 #
-#   epdg-live.sh PASSWORD_FILE
+#   ROUTER=192.0.2.1 TLS_SHA256=AA:..:FF epdg-live.sh PASSWORD_FILE
+#
+#   ROUTER: the router's address (also its SSH host, as root, for sipd);
+#   TLS_SHA256: its certificate fingerprint
 #
 #   DRY=1: a dry run against 192.0.2.1 (nobody answers): netns, interface,
 #          vici and the monitoring, no AKA, no IMS; sipd stays on.
@@ -14,7 +17,7 @@
 #
 # Runs Debian's charon and ims-netd in a privileged container (ims-netd
 # makes the line's netns: CAP_SYS_ADMIN); ims-netd sets the tunnel up over
-# vici and watches it. Before: the wwand-ims sipd line on the Chateau is stopped
+# vici and watches it. Before: the wwand-ims sipd line on the router is stopped
 # (one IMS registration of the SIM at a time); after: started again. The
 # password file (the rpcd login 'asterisk') is copied for the run and
 # removed. Prints no IMSI, ICCID or IMEI.
@@ -25,7 +28,12 @@ here=$(cd "$(dirname "$0")/.." && pwd)
 build=/vol/release/asterisk-ims/build/ims-netd
 plugins=/vol/release/asterisk-ims/strongswan/plugins-build
 work=/vol/release/asterisk-ims/spike/epdg-live
-router=root@192.168.203.245
+dry=${DRY:-0}
+[ "$dry" = 1 ] || { [ -n "${ROUTER:-}" ] && [ -n "${TLS_SHA256:-}" ]; } ||
+	{ echo "ROUTER and TLS_SHA256 are needed" >&2; exit 2; }
+router=root@${ROUTER:-192.0.2.1}
+# the dry run's pin: well-formed, matches nothing
+dummy_pin=$(printf '00:%.0s' $(seq 31))00
 img=${IMS_CHARON_IMAGE:-asterisk-ims-charon:trixie}
 name=ims-epdg-live
 
@@ -35,7 +43,7 @@ cleanup() {
 	rm -rf "$work/creds"
 	if [ "$sipd_stopped" = 1 ]; then
 		ssh -o BatchMode=yes -o ConnectTimeout=8 "$router" /etc/init.d/wwand-ims-sipd start &&
-			echo "Chateau: sipd started again" || echo "Chateau: STARTING sipd FAILED"
+			echo "router: sipd started again" || echo "router: STARTING sipd FAILED"
 	fi
 }
 trap cleanup EXIT INT TERM
@@ -46,16 +54,15 @@ chmod 700 "$work" "$work/creds"
 cp "$pwsrc" "$work/creds/line0-rpcd"
 chmod 600 "$work/creds/line0-rpcd"
 
-cat > "$work/etc/ims-netd.conf" <<'EOF'
+cat > "$work/etc/ims-netd.conf" <<EOF
 [asterisk-ims0]
-card = wwand:https://192.168.203.245/ubus#modem=MODEM
-tls_sha256 = EE:96:0D:DF:1C:C6:4C:51:B0:E5:57:58:65:B2:42:1A:5D:40:AB:F8:34:AD:10:B2:E0:6C:D8:22:C8:B4:33:01
+card = wwand:https://${ROUTER:-192.0.2.1}/ubus#modem=MODEM
+tls_sha256 = ${TLS_SHA256:-$dummy_pin}
 username = asterisk
 password_credential = line0-rpcd
 EOF
-dry=${DRY:-0}
 sed -i "s/#modem=MODEM/#modem=${MODEM:-wwmodem1}/" "$work/etc/ims-netd.conf"
-echo "card: ${MODEM:-wwmodem1} on the Chateau"
+echo "card: ${MODEM:-wwmodem1} on $router"
 [ "$dry" = 1 ] && echo "epdg = 192.0.2.1" >> "$work/etc/ims-netd.conf"
 
 # charon's own settings for the test (one setting per line)
@@ -67,7 +74,7 @@ printf '%s\n' 'charon-systemd {' \
 if [ "$dry" != 1 ] && [ "${SIPD:-stop}" != keep ]; then
 	ssh -o BatchMode=yes -o ConnectTimeout=8 "$router" /etc/init.d/wwand-ims-sipd stop
 	sipd_stopped=1
-	echo "Chateau: sipd stopped"
+	echo "router: sipd stopped"
 fi
 
 docker run -d --name "$name" --privileged \

@@ -143,7 +143,7 @@ strongswan.conf drops `load_modular` and charon-systemd aborts.
   AUTS, mac, busy with retry_after_ms, an unknown IMSI, a malformed RAND,
   not_allowed, a wrong certificate refused, no secrets in the log, a
   world-readable password file refused. Passes.
-- Against the Chateau (E392, wwmodem1, login `asterisk`): `identity` ok,
+- Against router A (E392, wwmodem1, login `asterisk`): `identity` ok,
   mnc_digits 2. No AKA yet: a real one needs the ePDG's challenge.
 
 ### Review 2026-12-19 (everything so far), fixed
@@ -185,7 +185,7 @@ and ims-netd monitors it, without swanctl files.
   privileged container: netns and interface made, load-conn and initiate
   accepted, the failed attempt seen at once ("establishing CHILD_SA 'ims'
   failed"), retried after 10 s; after ims-netd stops no IKE_SA and no netns.
-- Live run with the GDSP SIM (901/28, the Chateau's E392): **the network
+- Live run with the GDSP SIM (901/28, router A's E392): **the network
   has no public ePDG**. `epdg.epc.mnc028.mcc901.pub.3gppnetwork.org`
   resolves to 127.0.0.1 (default resolver, 1.1.1.1, 8.8.8.8), charon sent
   IKE_SA_INIT to itself and refused itself with AUTH_FAILED. No request
@@ -196,8 +196,8 @@ and ims-netd monitors it, without swanctl files.
 
 ## 0.7 Live: tunnel and IMS registration with Vodafone DE (2026-12-19)
 
-The card: the Chateau's RG650E (`wwmodem0`, the internet fallback; the
-user allowed it to be down for a few hours), slot 2, the eUICC's Vodafone
+The card: router A's RG650E (`wwmodem0`, an internet fallback, down for
+a few hours), slot 2, the eUICC's Vodafone
 DE profile (262/02), the modem's own IMS off. `simauth_user asterisk` on
 wwmodem0 (see the wwand note below). `spike/epdg-live.sh` with
 `MODEM=wwmodem0 SIPD=keep REGISTER=1` (sipd's line uses the other SIM).
@@ -230,7 +230,7 @@ wwmodem0 (see the wwand note below). `spike/epdg-live.sh` with
 - wwand (1.10.0_pre65): `sim_slot` and `simauth_user` set in one commit
   lost the plugin option (the modem restarted through wwand's retire path
   after the options were handed out). Two reloads touching only
-  `simauth_user` fixed it; the wwand session has the fix (with the user).
+  `simauth_user` fixed it; fixed in wwand after that.
 
 ## 0.8 sec-agree in ims-netd, and over IPv6 (2026-12-19)
 
@@ -301,8 +301,8 @@ with sec-agree and a de-registration over TCP.
 ## Phase 1 and 2: done (2026-12-19)
 
 `res_pjsip_ims` on Asterisk 22.12 (asterisk-debian av2 with patch 9998),
-in the live container `spike/ast-live.sh` against Vodafone DE through the
-Chateau's SIM:
+in the live container `spike/ast-live.sh` against Vodafone DE through
+router A's SIM:
 
 - REGISTER: unprotected 401, IMS-AKA through ims-netd, the four
   sec-agree SAs, the protected REGISTER 200 with P-Associated-URI and
@@ -313,7 +313,7 @@ Chateau's SIM:
   module reload de-registers (200) and registers again at once.
 - MO call to the mailbox: INVITE to `tel:` with phone-context, reliable
   183 with SDP, PRACK, 180, 200, ACK, BYE; AMR, RTP both ways, no loss.
-- MT call from a fixed line (easybell): INVITE over TCP to port_us, 100
+- MT call from a fixed line: INVITE over TCP to port_us, 100
   and 200 back over TCP, the copies of the responses over UDP uc→ps (what
   Vodafone DE acts on), ACK, Echo for 20 s with AMR-WB both ways
   (575/656 packets, loss 0), BYE from the far end.
@@ -362,7 +362,7 @@ Chateau's SIM:
   (our RP-ACK report: 202). Tested: to our own number, 1 part GSM 7-bit
   with umlauts and €, 7 parts UCS-2 with an emoji, joined. Telekom DE
   answers 202 too, but sends the report only to a contact with
-  `+g.3gpp.smsip`; with it, the NR7101's SIM gets RP-ERROR cause 10
+  `+g.3gpp.smsip`; with it, router B's SIM gets RP-ERROR cause 10
   (call barred): no SMS on that SIM. So without `sms_receive` a sent SMS
   is known as taken by the network, no more.
 - ims-netd as its own user (0.4.0): charon drops CAP_CHOWN after loading

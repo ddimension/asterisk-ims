@@ -14,8 +14,8 @@
  *   rsim:<spec>                               a reader of this host, through
  *                                             wwand-rsim's rsim-card <spec>
  *
- * Calls block; they take well under a second (an AKA over HTTPS on the
- * Chateau's E392 answered in 0.07 s), at most about 10 s when the router
+ * Calls block; they take well under a second (an AKA over HTTPS on a
+ * router's E392 answered in 0.07 s), at most about 10 s when the router
  * does not answer. No key material is ever logged. Wiping is best effort:
  * our buffers are wiped, the copies in libcurl's, OpenSSL's and json-c's
  * buffers are not (ims-netd turns core dumps off for that reason).
