@@ -4715,9 +4715,21 @@ static void stop_lines(void)
 	for (i = 0; i < nlines; i++) {
 		struct ims_line *l = lines[i];
 
-		if (l->thread != AST_PTHREADT_NULL)
+		if (l->thread != AST_PTHREADT_NULL) {
 			pthread_join(l->thread, NULL);
+			l->thread = AST_PTHREADT_NULL;
+		}
 	}
+}
+
+/* Asterisk's shutdown does not unload the modules ('core stop now', as
+ * the systemd unit does it, runs no cleanups): stop the lines here, so
+ * that each de-REGISTERs (the exchange at most 8 s, after an AKA call it
+ * may be in; the lines in parallel) while the
+ * tunnel is still up (ims-netd.service is ordered Before=asterisk). */
+static void ims_atexit(void)
+{
+	stop_lines();
 }
 
 static void free_lines(void)
@@ -4760,6 +4772,7 @@ static int unload_module(void)
 {
 	int k;
 
+	ast_unregister_atexit(ims_atexit);
 	sms_stopping = 1;
 	ast_msg_tech_unregister(&sms_msg_tech);
 	ast_manager_unregister("IMSShowLines");
@@ -4811,6 +4824,7 @@ static int unload_module(void)
 				"Show the IMS lines");
 			ast_msg_tech_register(&sms_msg_tech);
 			start_lines();
+			ast_register_atexit(ims_atexit);
 			return -1;
 		}
 	}
@@ -4846,6 +4860,7 @@ static int load_module(void)
 		"Show the IMS lines");
 	ast_msg_tech_register(&sms_msg_tech);
 	start_lines();
+	ast_register_atexit(ims_atexit);
 	return AST_MODULE_LOAD_SUCCESS;
 }
 

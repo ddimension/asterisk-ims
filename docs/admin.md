@@ -95,6 +95,14 @@ section 1 is not needed and the line owns the card.
    charon (it loads plugins only at start): every IPsec SA of the host
    goes down for a moment, other VPNs included.
 
+   AppArmor: the package adds `include if exists
+   <abstractions/strongswan-ims>` to
+   `/etc/apparmor.d/local/usr.sbin.charon-systemd`, the rules its plugins
+   need in charon's profile (Debian ships that profile in complain mode;
+   with `aa-enforce` they keep working). They cover the default
+   `state_dir` of ims-pcscf and `program` of ext-aka; other paths need
+   rules of your own in that file.
+
 2. The host must reach the router on TCP 443 (open a firewall between
    them for exactly this port) and the ePDG on UDP 500 and 4500. The
    router's fingerprint, seen from here, must match step 1.5:

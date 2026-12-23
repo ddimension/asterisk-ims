@@ -1,0 +1,14 @@
+#!/bin/sh
+set -e
+
+# the include line of the postinst; the file is the admin's
+if [ "$1" = purge ]; then
+	local_file=/etc/apparmor.d/local/usr.sbin.charon-systemd
+	if [ -f "$local_file" ]; then
+		sed -i '/^include if exists <abstractions\/strongswan-ims>$/d' "$local_file"
+	fi
+fi
+
+#DEBHELPER#
+
+exit 0

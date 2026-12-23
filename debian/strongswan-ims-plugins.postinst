@@ -4,6 +4,26 @@
 # stays stopped.
 set -e
 
+# AppArmor: charon's profile (Debian's, the admin's local file) includes
+# what the plugins need; then the profile is loaded again, before charon
+# restarts. 'include if exists': harmless once the package is removed.
+if [ "$1" = configure ]; then
+	local_file=/etc/apparmor.d/local/usr.sbin.charon-systemd
+	line='include if exists <abstractions/strongswan-ims>'
+	if [ -d /etc/apparmor.d/local ] && ! grep -qxF "$line" "$local_file" 2>/dev/null; then
+		# on a line of its own, also after a last line without newline
+		if [ -s "$local_file" ] && [ -n "$(tail -c1 "$local_file")" ]; then
+			echo >> "$local_file"
+		fi
+		printf '%s\n' "$line" >> "$local_file"
+	fi
+	profile=/etc/apparmor.d/usr.sbin.charon-systemd
+	if [ -f "$profile" ] && command -v apparmor_parser >/dev/null &&
+	   aa-enabled --quiet 2>/dev/null; then
+		apparmor_parser -r -T -W "$profile" || true
+	fi
+fi
+
 if [ "$1" = configure ] && [ -d /run/systemd/system ]; then
 	# ims-netd's drop-in for strongswan.service may be new (unpacked in
 	# the same run)

@@ -4,3 +4,4 @@ usr/lib/ipsec/plugins/libstrongswan-ims-pcscf.so
 strongswan/conf/ext-aka.conf etc/strongswan.d/charon/
 strongswan/conf/epdg-idr.conf etc/strongswan.d/charon/
 strongswan/conf/ims-pcscf.conf etc/strongswan.d/charon/
+strongswan/apparmor/strongswan-ims etc/apparmor.d/abstractions/

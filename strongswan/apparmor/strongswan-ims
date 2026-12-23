@@ -1,0 +1,15 @@
+# asterisk-ims: what the plugins of strongswan-ims-plugins need in charon's
+# AppArmor profile (Debian's usr.sbin.charon-systemd, in complain mode as
+# shipped). Included from local/usr.sbin.charon-systemd by the package.
+# The paths are the plugins' defaults: with another ims-pcscf state_dir
+# or ext-aka program, add rules for them to local/usr.sbin.charon-systemd.
+
+  # ims-pcscf: the P-CSCF state files for ims-netd (the directory is
+  # given to ims-netd's group, setgid)
+  capability fsetid,
+  /run/strongswan-ims/   rw,
+  /run/strongswan-ims/** rw,
+
+  # ext-aka: the AKA through ims-netd's control socket
+  /usr/sbin/ims-netctl   rix,
+  /run/ims-netd/ctl      rw,
