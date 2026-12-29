@@ -93,7 +93,7 @@ static const char *const EALGS[] = { "null", "aes-cbc", "des-ede3-cbc" };
  * are not among them. */
 enum { O_PANI, O_UA, O_EXPIRES, O_CC, O_ALGS, O_EALGS, O_T1, O_T2, O_REGEVENT, O_PRECOND,
 	O_VIDEO, O_VIDEO_AS, O_VIDEO_AVPF, O_VIDEO_FMTP, O_SMS_SEND, O_SMS_RECEIVE, O_SMSC, O_SMS_PSI,
-	O_COUNT };
+	O_KEEP_RINGING, O_COUNT };
 
 static const struct {
 	const char *name, *def;
@@ -123,6 +123,11 @@ static const struct {
 	[O_SMS_RECEIVE] = { "sms_receive", "no" },
 	[O_SMSC] = { "smsc", "" },
 	[O_SMS_PSI] = { "sms_psi", "" },
+	/* incoming calls: an error answer of Asterisk's once it took the
+	 * call (busy, congestion, ...) is not sent to the network, so that the
+	 * number's other devices (the phone with the SIM, a MultiSIM) keep
+	 * ringing; the call ends when the network says so (CANCEL) */
+	[O_KEEP_RINGING] = { "keep_ringing", "no" },
 };
 
 /* the SMS centres of the networks this ran on (public numbers): the
@@ -229,6 +234,7 @@ struct ims_line {
 	int t1, t2;                   /* SIP timers, ms */
 	int reg_event, precond;
 	int video_opt, video_as, video_avpf;
+	int keep_ringing;
 	char video_fmtp[160];
 	/* a 488 to a video offer may be the callee's or the network's: the
 	 * next call to that number (v488_to, its digits) goes without video,
@@ -1497,6 +1503,7 @@ static int set_opt(struct ims_line *l, int o, const char *v, const char *origin)
 	case O_VIDEO_AVPF:
 	case O_SMS_SEND:
 	case O_SMS_RECEIVE:
+	case O_KEEP_RINGING:
 		if (!ast_true(v) && !ast_false(v))
 			return -1;
 		break;
@@ -1581,6 +1588,7 @@ static void resolve_opts(struct ims_line *l, const char *imsi, const char *iccid
 	ast_copy_string(l->video_fmtp, l->opt[O_VIDEO_FMTP], sizeof(l->video_fmtp));
 	l->sms_send = ast_true(l->opt[O_SMS_SEND]);
 	l->sms_recv = ast_true(l->opt[O_SMS_RECEIVE]);
+	l->keep_ringing = ast_true(l->opt[O_KEEP_RINGING]);
 	ast_copy_string(l->smsc, l->opt[O_SMSC], sizeof(l->smsc));
 	ast_copy_string(l->sms_psi, l->opt[O_SMS_PSI], sizeof(l->sms_psi));
 }
@@ -3384,6 +3392,15 @@ to_pcscf:
 	return PJ_SUCCESS;
 }
 
+/* keep_ringing: ims_on_tx_response marks the error answer to an incoming
+ * call (tdata->mod_data[ims_module.id]); here, after printing, its bytes
+ * become a CRLFCRLF (on TCP the keepalive of RFC 5626 4.4.1; on UDP four
+ * bytes a SIP stack skips), on each retransmission too. The transaction
+ * takes it as sent, ends as after any final answer (ACK timeout, 64*T1)
+ * and opens no other way to the network; a CANCEL in that time gets a 200 */
+static char KEEP_MARK, PROV_MARK, ANSWER_MARK;
+static char KEEPALIVE[] = "\r\n\r\n";
+
 /* after printing: a response leaving on port_us (UDP or TCP) also goes
  * U:port_uc -> P:port_ps over UDP */
 static pj_status_t ims_on_tx_response_copy(pjsip_tx_data *tdata)
@@ -3392,6 +3409,12 @@ static pj_status_t ims_on_tx_response_copy(pjsip_tx_data *tdata)
 	int which, cur, fd;
 	struct sockaddr_storage ss = { 0 };
 	socklen_t sl;
+
+	if (ims_module.id >= 0 && tdata->mod_data[ims_module.id] == &KEEP_MARK) {
+		memcpy(tdata->buf.start, KEEPALIVE, sizeof(KEEPALIVE) - 1);
+		tdata->buf.cur = tdata->buf.start + sizeof(KEEPALIVE) - 1;
+		return PJ_SUCCESS;
+	}
 
 	ast_rwlock_rdlock(&lines_lock);
 	l = line_by_transport(tdata->tp_info.transport, &which);
@@ -3422,6 +3445,46 @@ static pj_status_t ims_on_tx_response_copy(pjsip_tx_data *tdata)
 	return PJ_SUCCESS;
 }
 
+/* keep_ringing, on every send of a response (before printing; also when
+ * pjsip sends it later, when the session is gone): an error answer
+ * (4xx-6xx, not the 487 after the network's CANCEL) to the initial INVITE
+ * of an incoming call on such a line, once a 1xx went out (so that the
+ * network does not repeat the INVITE), before the call was answered (not
+ * the 491 to a re-INVITE before the ACK), is marked; pjsip may send it
+ * after the dialog went DISCONNECTED by it (inv->cause) */
+static void keep_ringing(pjsip_tx_data *tdata)
+{
+	pjsip_cseq_hdr *cs = PJSIP_MSG_CSEQ_HDR(tdata->msg);
+	int code = tdata->msg->line.status.code, which;
+	pjsip_dialog *dlg;
+	pjsip_inv_session *inv;
+	struct ims_line *l;
+
+	if (ims_module.id < 0 || !cs || cs->method.id != PJSIP_INVITE_METHOD
+	    || tdata->mod_data[ims_module.id] == &KEEP_MARK || !(dlg = pjsip_tdata_get_dlg(tdata))
+	    || dlg->role != PJSIP_ROLE_UAS || !(inv = pjsip_dlg_get_inv_session(dlg)))
+		return;
+	if (code < 300) {
+		/* a 1xx before the answer arms it, an answer (2xx) disarms it */
+		if (code >= 200)
+			dlg->mod_data[ims_module.id] = &ANSWER_MARK;
+		else if (inv->state <= PJSIP_INV_STATE_EARLY && dlg->mod_data[ims_module.id] != &ANSWER_MARK)
+			dlg->mod_data[ims_module.id] = &PROV_MARK;
+		return;
+	}
+	if (code < 400 || code == PJSIP_SC_REQUEST_TERMINATED || dlg->mod_data[ims_module.id] != &PROV_MARK
+	    || !(inv->state <= PJSIP_INV_STATE_EARLY || (inv->state == PJSIP_INV_STATE_DISCONNECTED && inv->cause == code)))
+		return;
+	ast_rwlock_rdlock(&lines_lock);
+	l = line_by_transport(tdata->tp_info.transport, &which);
+	if (l && l->keep_ringing) {
+		tdata->mod_data[ims_module.id] = &KEEP_MARK;
+		ast_log(LOG_NOTICE, "%s: incoming call: %d %.*s not sent (keep_ringing): the network goes on ringing the number's other devices\n",
+			l->name, code, (int)tdata->msg->line.status.reason.slen, tdata->msg->line.status.reason.ptr);
+	}
+	ast_rwlock_unlock(&lines_lock);
+}
+
 /* the rport ims_on_rx_request added comes off the response's Via before
  * it is printed (this module runs before the transport layer's printing) */
 static pj_status_t ims_on_tx_response(pjsip_tx_data *tdata)
@@ -3434,6 +3497,7 @@ static pj_status_t ims_on_tx_response(pjsip_tx_data *tdata)
 		pj_list_erase(mk);
 		via->rport_param = -1;
 	}
+	keep_ringing(tdata);
 	return PJ_SUCCESS;
 }
 

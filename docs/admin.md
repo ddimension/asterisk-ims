@@ -260,6 +260,23 @@ section 1 is not needed and the line owns the card.
        ; outgoing: national (0...), international (00..., +...) alike
        exten => _0X.,1,Dial(PJSIP/${EXTEN}@ims-line0,120)
 
+   Incoming calls and the number's other devices: the network may ring
+   the number on more devices than this line, the phone with the SIM or
+   a MultiSIM. An error answer from Asterisk to an incoming call then
+   ends the call on all of them; say, a softphone app on that phone
+   reports busy because the phone rings, and Asterisk passes the busy
+   on. With `keep_ringing = yes` the line does not send such an answer:
+   any 4xx to 6xx to the incoming INVITE after the line's first 1xx and
+   before the call is answered (a NOTICE in the log says so). Asterisk's
+   own leg ends at once; the network goes on ringing the other devices
+   and ends the call itself (a CANCEL when one answers or the caller
+   hangs up). Not held back: a 3xx, the 487 after the network's CANCEL,
+   and errors before any 1xx or before Asterisk has a session for the
+   call (overload 503, 420/488 from the INVITE's checks). Without other
+   devices the caller hears ringing until the network gives up or goes
+   to its voicemail. Each held-back answer keeps its transaction for
+   64*T1 (32 s by default), on UDP with a CRLFCRLF in place of each retransmission.
+
    Video calls (GSMA IR.94, H.264) need `h264` in the `allow =` of the
    line's endpoint and of the other side's (Asterisk passes video
    through, it does not transcode it), and phones that send video. With

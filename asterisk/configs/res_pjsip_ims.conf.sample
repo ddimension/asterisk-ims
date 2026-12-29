@@ -46,13 +46,21 @@
 ;smsc = +49...                   ; the SMS centre; known for Telekom, Vodafone
 ;                               ; and O2 DE by the IMSI
 ;sms_psi = sip:...              ; Request-URI of sent SMS instead of tel:<smsc>
+;keep_ringing = no              ; incoming calls: an error answer of Asterisk's
+;                               ; (4xx-6xx: busy, congestion, ...) after its
+;                               ; 100 Trying is not sent; Asterisk's leg ends,
+;                               ; the network goes on ringing the number's
+;                               ; other devices (the phone with the SIM).
+;                               ; Without others the caller hears ringing
+;                               ; until the network gives up. docs/admin.md
 
 ; Per SIM: a section with type = sim matches the card by a prefix of its
 ; IMSI or ICCID and sets any of pani, user_agent, expires, country_code,
 ; sec_algs, sec_ealgs, t1, t2, reg_event, preconditions, video, video_as,
-; video_avpf, video_fmtp, sms_send, sms_receive, smsc, sms_psi. Layers, lowest
-; first: the default (or what the IMSI gives), the line's section, then
-; each matching SIM section in file order. `ims show config` shows each
+; video_avpf, video_fmtp, sms_send, sms_receive, smsc, sms_psi,
+; keep_ringing. Layers, lowest first: the default (or what the IMSI
+; gives), the line's section, then each matching SIM section in file
+; order. `ims show config` shows each
 ; value and where it comes from.
 ;[telekom-de]
 ;type = sim

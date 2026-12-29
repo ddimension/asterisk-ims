@@ -1,3 +1,13 @@
+asterisk-ims (0.4.4+sw6.0.1.6.deb13u9-0~av1) trixie; urgency=medium
+
+  * asterisk-ims: new option keep_ringing (default no). An error answer of
+    Asterisk's to an incoming call once it took it (busy, congestion, ...)
+    is then not sent to the network, which goes on ringing the number's
+    other devices: a softphone app on the phone with the SIM reported busy
+    because the phone rang, and the network ended the call there too.
+
+ -- André Valentin <avalentin@marcant.net>  Tue, 29 Dec 2026 06:44:27 +0100
+
 asterisk-ims (0.4.3+sw6.0.1.6.deb13u9-0~av1) trixie; urgency=medium
 
   * strongswan-ims-plugins: the AppArmor rules allow ims-netctl
